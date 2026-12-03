@@ -1,13 +1,13 @@
 import { useEffect, useState, type ChangeEvent } from "react";
 import { API_BASE_URL, apiClient } from "./api/client";
 import { ExportPreviewLayout } from "./components/ExportPreviewLayout";
+import { InteractivePolygonOverlay } from "./components/InteractivePolygonOverlay";
 import { MapViewer } from "./components/MapViewer";
 import type {
   DetectedObjectItem,
   ExportResponse,
   GeoJSONFeatureCollection,
   HealthResponse,
-  Project,
   PromoteFeatureResponse,
   UploadDigitizeResponse,
   WorkflowStep,
@@ -25,10 +25,8 @@ const STEPS: { id: WorkflowStep; label: string }[] = [
 export function App() {
   const [step, setStep] = useState<WorkflowStep>("digitasi");
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<number>(1);
 
-  const [targetImageIndex, setTargetImageIndex] = useState<number>(3);
   const [metersPerPixel, setMetersPerPixel] = useState<number>(0.25);
   const [projectedCrs, setProjectedCrs] = useState<string>("EPSG:32748");
 
@@ -39,6 +37,8 @@ export function App() {
 
   const [selectedCandidate, setSelectedCandidate] =
     useState<DetectedObjectItem | null>(null);
+  const [savingLines, setSavingLines] = useState(false);
+  const [savedLineMsg, setSavedLineMsg] = useState<string | null>(null);
   const [featureCode, setFeatureCode] = useState<string>("PARCEL-NEW-001");
   const [featureName, setFeatureName] = useState<string>("Bidang Tanah Baru");
   const [promotedFeature, setPromotedFeature] =
@@ -55,10 +55,9 @@ export function App() {
     apiClient
       .listProjects()
       .then((list) => {
-        setProjects(list);
         if (list.length > 0) setSelectedProjectId(list[0].id);
       })
-      .catch(() => setProjects([]));
+      .catch(() => setSelectedProjectId(1));
   }, []);
 
   useEffect(() => {
@@ -81,10 +80,10 @@ export function App() {
       const res = await apiClient.uploadAndDetect(
         file,
         selectedProjectId,
-        targetImageIndex,
         metersPerPixel
       );
       setUploadResult(res);
+      setSavedLineMsg(null);
       if (res.detected_objects.length > 0) {
         setSelectedCandidate(res.detected_objects[0]);
       } else {
@@ -96,6 +95,51 @@ export function App() {
       );
     } finally {
       setUploading(false);
+    }
+  }
+
+  function handleUpdateCandidatePoints(nextPoints: [number, number][]) {
+    if (!selectedCandidate || !uploadResult) return;
+    setSavedLineMsg(null);
+    const updated = { ...selectedCandidate, pixel_points: nextPoints };
+    setSelectedCandidate(updated);
+    setUploadResult({
+      ...uploadResult,
+      detected_objects: uploadResult.detected_objects.map((item) =>
+        item.id === updated.id ? updated : item
+      ),
+    });
+  }
+
+  async function handleSaveEditedLines() {
+    if (!selectedCandidate || !uploadResult) return;
+    setSavingLines(true);
+    setSavedLineMsg(null);
+    try {
+      const res = await apiClient.updateDetectedPixels(selectedCandidate.id, {
+        pixel_points: selectedCandidate.pixel_points,
+        image_width: uploadResult.image_width,
+        image_height: uploadResult.image_height,
+        meters_per_pixel: metersPerPixel,
+      });
+      const updated = {
+        ...selectedCandidate,
+        pixel_points: res.pixel_points,
+        area_sqm: res.area_sqm,
+        perimeter_m: res.perimeter_m,
+      };
+      setSelectedCandidate(updated);
+      setUploadResult({
+        ...uploadResult,
+        detected_objects: uploadResult.detected_objects.map((item) =>
+          item.id === updated.id ? updated : item
+        ),
+      });
+      setSessionFeatureIds([]);
+      setPromotedFeature(null);
+      setSavedLineMsg("Garis tersimpan");
+    } finally {
+      setSavingLines(false);
     }
   }
 
@@ -143,6 +187,14 @@ export function App() {
         targetFeatureIds
       );
       setExportResult(res);
+
+      // Trigger direct browser download without showing extra notice banner
+      const link = document.createElement("a");
+      link.href = `${API_BASE_URL}${res.download_url}`;
+      link.download = res.filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
     } finally {
       setExporting(false);
     }
@@ -206,27 +258,9 @@ export function App() {
       </aside>
 
       <main className="workspace">
-        <header className="topbar">
-          <div className="topbar-left">
-            <label>
-              Proyek:
-              <select
-                value={selectedProjectId}
-                onChange={(e) => setSelectedProjectId(Number(e.target.value))}
-              >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.project_code} — {p.project_name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-        </header>
-
         {step === "digitasi" && (
           <section className="content-card">
-            <h2>1. Digitasi Otomatis (Ekstrak Gambar ke-{targetImageIndex} PDF)</h2>
+            <h2>1. Digitasi Otomatis</h2>
             <div className="upload-bar">
               <label className="file-picker">
                 <span>{uploading ? "Memproses..." : "Upload PDF / Gambar Peta"}</span>
@@ -237,16 +271,35 @@ export function App() {
                   disabled={uploading}
                 />
               </label>
-              <label className="inline-input">
-                Target Gambar ke-
-                <input
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={targetImageIndex}
-                  onChange={(e) => setTargetImageIndex(Number(e.target.value))}
-                />
-              </label>
+
+              {selectedCandidate && (
+                <>
+                  <label className="inline-input">
+                    Nama File:
+                    <input
+                      type="text"
+                      placeholder="nama_file_export"
+                      value={customFilename}
+                      onChange={(e) => setCustomFilename(e.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={handleExport}
+                    disabled={exporting}
+                  >
+                    {exporting ? "Mengekspor..." : "Export .DWG"}
+                  </button>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={() => setStep("hasil")}
+                  >
+                    Lihat Hasil
+                  </button>
+                </>
+              )}
             </div>
 
             {uploadError && <div className="alert-err">{uploadError}</div>}
@@ -276,12 +329,32 @@ export function App() {
                     />
                   </div>
                   <div className="image-panel">
-                    <div className="image-caption">Hasil Deteksi Poligon Otomatis</div>
-                    <img
-                      src={`${API_BASE_URL}${uploadResult.overlay_image_url}`}
-                      alt="Overlay hasil deteksi poligon"
-                    />
+                    <div className="image-caption">
+                      Hasil Deteksi Poligon Biru (Bisa Diedit)
+                    </div>
+                    {selectedCandidate ? (
+                      <InteractivePolygonOverlay
+                        imageUrl={`${API_BASE_URL}${uploadResult.original_image_url}`}
+                        imageWidth={uploadResult.image_width}
+                        imageHeight={uploadResult.image_height}
+                        points={selectedCandidate.pixel_points}
+                        onChangePoints={handleUpdateCandidatePoints}
+                        onSaveEdits={handleSaveEditedLines}
+                        saving={savingLines}
+                        savedMessage={savedLineMsg}
+                      />
+                    ) : (
+                      <img
+                        src={`${API_BASE_URL}${uploadResult.overlay_image_url}`}
+                        alt="Overlay hasil deteksi poligon"
+                      />
+                    )}
                   </div>
+                </div>
+
+                <div className="inline-export-preview">
+                  <h3>Lihat Hasil Export (.DWG / .DXF)</h3>
+                  <ExportPreviewLayout />
                 </div>
               </>
             )}
@@ -413,29 +486,13 @@ export function App() {
 
             {exportResult && (
               <div className="export-result">
-                <div>
-                  Export selesai: <strong>{exportResult.filename}</strong>
-                </div>
-                {exportResult.note && (
-                  <p className="note-box">{exportResult.note}</p>
-                )}
-                <div className="upload-bar" style={{ marginTop: "10px" }}>
-                  <a
-                    className="download-btn"
-                    href={`${API_BASE_URL}${exportResult.download_url}`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Unduh {exportResult.filename}
-                  </a>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    onClick={() => setStep("hasil")}
-                  >
-                    Buka Layout Hasil Export &rarr;
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className="primary-btn"
+                  onClick={() => setStep("hasil")}
+                >
+                  Buka Layout Hasil Export &rarr;
+                </button>
               </div>
             )}
           </section>
