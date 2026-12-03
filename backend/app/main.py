@@ -43,7 +43,7 @@ from app.services.digitization_service import DigitizationService
 from app.services.pdf_vision_service import (
     decode_direct_image,
     detect_land_parcels,
-    extract_target_image_from_pdf,
+    extract_last_image_from_pdf,
     pixel_polygon_to_wgs84_geojson,
 )
 from app.utils.spatial import prepare_multipolygon_for_db
@@ -66,6 +66,13 @@ app.add_middleware(
 )
 
 app.mount("/storage", StaticFiles(directory=str(STORAGE_ROOT)), name="storage")
+
+
+class UpdatePixelsRequest(BaseModel):
+    pixel_points: List[List[int]]
+    image_width: int
+    image_height: int
+    meters_per_pixel: float = 0.25
 
 
 class PromoteRequest(BaseModel):
@@ -114,13 +121,12 @@ async def upload_and_detect(
     file: UploadFile = File(...),
     project_id: int = Form(1),
     user_id: int = Form(1),
-    target_image_index: int = Form(3),
     meters_per_pixel: float = Form(0.25),
     db: Session = Depends(get_db),
 ) -> dict:
     """
-    Upload a PDF (or image), automatically extract the N-th image (default: 3rd),
-    detect land parcel polygons via OpenCV, and store metadata + candidates in MySQL.
+    Upload a PDF (or image), automatically select the image/page containing
+    land-parcel boundary lines, detect polygons via OpenCV, and store in MySQL.
     """
     raw_bytes = await file.read()
     if not raw_bytes:
@@ -130,9 +136,7 @@ async def upload_and_detect(
     ext = Path(filename).suffix.lower()
 
     if ext == ".pdf":
-        extracted = extract_target_image_from_pdf(
-            raw_bytes, target_index=target_image_index
-        )
+        extracted = extract_last_image_from_pdf(raw_bytes)
         file_type = "pdf"
     else:
         extracted = decode_direct_image(raw_bytes)
@@ -253,6 +257,43 @@ async def upload_and_detect(
         "original_image_url": f"/storage/uploads/{orig_png_name}",
         "overlay_image_url": f"/storage/uploads/{overlay_png_name}",
         "detected_objects": detected_payloads,
+    }
+
+
+@app.put("/api/detected-objects/{detected_id}/pixels")
+def update_detected_pixels(
+    detected_id: int, payload: UpdatePixelsRequest, db: Session = Depends(get_db)
+) -> dict:
+    """Update a detected_object geometry from user-edited pixel vertices."""
+    detected = db.get(DetectedObject, detected_id)
+    if detected is None:
+        raise HTTPException(status_code=404, detail="DetectedObject not found")
+    if len(payload.pixel_points) < 3:
+        raise HTTPException(status_code=400, detail="Minimal 3 titik poligon.")
+
+    pts = [(int(p[0]), int(p[1])) for p in payload.pixel_points]
+    raw_geojson = pixel_polygon_to_wgs84_geojson(
+        pts,
+        payload.image_width,
+        payload.image_height,
+        meters_per_pixel=payload.meters_per_pixel,
+    )
+    processed = prepare_multipolygon_for_db(raw_geojson)
+
+    with transaction_scope(db):
+        detected.geometry = processed.wkt_text
+        detected.geometry_geojson = processed.geojson_text
+        detected.area = processed.area_sqm
+        detected.perimeter = processed.perimeter_m
+        detected.validation_status = DetectedValidationStatus.corrected
+
+    return {
+        "id": detected.id,
+        "pixel_points": pts,
+        "area_sqm": detected.area,
+        "perimeter_m": detected.perimeter,
+        "geojson": json.loads(processed.geojson_text),
+        "validation_status": detected.validation_status.value,
     }
 
 

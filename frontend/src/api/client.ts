@@ -29,20 +29,39 @@ export const apiClient = {
   uploadAndDetect: (
     file: File,
     projectId: number,
-    targetImageIndex: number,
     metersPerPixel: number
   ): Promise<UploadDigitizeResponse> => {
     const form = new FormData();
     form.append("file", file);
     form.append("project_id", String(projectId));
     form.append("user_id", "1");
-    form.append("target_image_index", String(targetImageIndex));
     form.append("meters_per_pixel", String(metersPerPixel));
     return requestJson<UploadDigitizeResponse>("/api/digitize/upload", {
       method: "POST",
       body: form,
     });
   },
+
+  updateDetectedPixels: (
+    detectedId: number,
+    payload: {
+      pixel_points: [number, number][];
+      image_width: number;
+      image_height: number;
+      meters_per_pixel: number;
+    }
+  ): Promise<{
+    id: number;
+    pixel_points: [number, number][];
+    area_sqm: number;
+    perimeter_m: number;
+    validation_status: string;
+  }> =>
+    requestJson(`/api/detected-objects/${detectedId}/pixels`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
 
   promoteDetectedObject: (
     detectedId: number,

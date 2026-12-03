@@ -411,3 +411,90 @@ body {
   color: #64748b;
   margin-top: 2px;
 }
+
+.interactive-overlay-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+}
+
+.overlay-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.overlay-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.saved-pill {
+  font-size: 0.78rem;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #dcfce7;
+  color: #166534;
+  font-weight: 600;
+}
+
+.svg-stage {
+  position: relative;
+  width: 100%;
+  user-select: none;
+  touch-action: none;
+}
+
+.stage-img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.stage-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.vertex-handle {
+  cursor: grab;
+}
+
+.vertex-handle:active {
+  cursor: grabbing;
+}
+
+.mid-handle {
+  cursor: pointer;
+  opacity: 0.85;
+}
+
+.secondary-btn {
+  padding: 9px 16px;
+  background: #e2e8f0;
+  color: #0f172a;
+  border: none;
+  border-radius: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.inline-export-preview {
+  margin-top: 8px;
+  padding-top: 14px;
+  border-top: 1px solid #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inline-export-preview h3 {
+  font-size: 0.95rem;
+  color: #0f172a;
+}
