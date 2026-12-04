@@ -9,13 +9,14 @@ __pycache__/
 .venv/
 venv/
 
-# Backend runtime storage
-backend/storage/uploads/
-backend/storage/exports/
+# Runtime storage
+storage/uploads/
+storage/exports/
 
 # Frontend
 frontend/node_modules/
 frontend/dist/
+*.tsbuildinfo
 
 # OS / IDE
 .DS_Store

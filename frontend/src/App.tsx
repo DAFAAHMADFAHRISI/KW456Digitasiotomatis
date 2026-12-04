@@ -5,10 +5,8 @@ import { InteractivePolygonOverlay } from "./components/InteractivePolygonOverla
 import { MapViewer } from "./components/MapViewer";
 import type {
   DetectedObjectItem,
-  ExportResponse,
   GeoJSONFeatureCollection,
   HealthResponse,
-  PromoteFeatureResponse,
   UploadDigitizeResponse,
   WorkflowStep,
 } from "./types/geospatial";
@@ -25,7 +23,6 @@ const STEPS: { id: WorkflowStep; label: string }[] = [
 export function App() {
   const [step, setStep] = useState<WorkflowStep>("digitasi");
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [selectedProjectId, setSelectedProjectId] = useState<number>(1);
 
   const [metersPerPixel, setMetersPerPixel] = useState<number>(0.25);
   const [projectedCrs, setProjectedCrs] = useState<string>("EPSG:32748");
@@ -37,35 +34,19 @@ export function App() {
 
   const [selectedCandidate, setSelectedCandidate] =
     useState<DetectedObjectItem | null>(null);
-  const [savingLines, setSavingLines] = useState(false);
   const [savedLineMsg, setSavedLineMsg] = useState<string | null>(null);
-  const [featureCode, setFeatureCode] = useState<string>("PARCEL-NEW-001");
-  const [featureName, setFeatureName] = useState<string>("Bidang Tanah Baru");
-  const [promotedFeature, setPromotedFeature] =
-    useState<PromoteFeatureResponse | null>(null);
-  const [sessionFeatureIds, setSessionFeatureIds] = useState<number[]>([]);
 
-  const [geojson, setGeojson] = useState<GeoJSONFeatureCollection | null>(null);
-  const [customFilename, setCustomFilename] = useState<string>("hasil_digitasi_bidang");
-  const [exportResult, setExportResult] = useState<ExportResponse | null>(null);
+  const [featureCode, setFeatureCode] = useState<string>("PARCEL-001");
+  const [featureName, setFeatureName] = useState<string>("Bidang Tanah");
+
+  const [customFilename, setCustomFilename] = useState<string>(
+    "hasil_digitasi_bidang"
+  );
   const [exporting, setExporting] = useState(false);
 
   useEffect(() => {
     apiClient.getHealth().then(setHealth).catch(() => setHealth(null));
-    apiClient
-      .listProjects()
-      .then((list) => {
-        if (list.length > 0) setSelectedProjectId(list[0].id);
-      })
-      .catch(() => setSelectedProjectId(1));
   }, []);
-
-  useEffect(() => {
-    apiClient
-      .getProjectGeoJSON(selectedProjectId)
-      .then(setGeojson)
-      .catch(() => setGeojson(null));
-  }, [selectedProjectId, promotedFeature]);
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -73,17 +54,10 @@ export function App() {
 
     setUploading(true);
     setUploadError(null);
-    setExportResult(null);
-    setPromotedFeature(null);
-    setSessionFeatureIds([]);
+    setSavedLineMsg(null);
     try {
-      const res = await apiClient.uploadAndDetect(
-        file,
-        selectedProjectId,
-        metersPerPixel
-      );
+      const res = await apiClient.uploadAndDetect(file, metersPerPixel);
       setUploadResult(res);
-      setSavedLineMsg(null);
       if (res.detected_objects.length > 0) {
         setSelectedCandidate(res.detected_objects[0]);
       } else {
@@ -91,7 +65,7 @@ export function App() {
       }
     } catch (err) {
       setUploadError(
-        err instanceof Error ? err.message : "Gagal memproses PDF/Gambar."
+        err instanceof Error ? err.message : "Gagal memproses gambar."
       );
     } finally {
       setUploading(false);
@@ -111,84 +85,23 @@ export function App() {
     });
   }
 
-  async function handleSaveEditedLines() {
-    if (!selectedCandidate || !uploadResult) return;
-    setSavingLines(true);
-    setSavedLineMsg(null);
-    try {
-      const res = await apiClient.updateDetectedPixels(selectedCandidate.id, {
-        pixel_points: selectedCandidate.pixel_points,
-        image_width: uploadResult.image_width,
-        image_height: uploadResult.image_height,
-        meters_per_pixel: metersPerPixel,
-      });
-      const updated = {
-        ...selectedCandidate,
-        pixel_points: res.pixel_points,
-        area_sqm: res.area_sqm,
-        perimeter_m: res.perimeter_m,
-      };
-      setSelectedCandidate(updated);
-      setUploadResult({
-        ...uploadResult,
-        detected_objects: uploadResult.detected_objects.map((item) =>
-          item.id === updated.id ? updated : item
-        ),
-      });
-      setSessionFeatureIds([]);
-      setPromotedFeature(null);
-      setSavedLineMsg("Garis tersimpan");
-    } finally {
-      setSavingLines(false);
-    }
-  }
-
-  async function handlePromote() {
+  function handleSaveEditedLines() {
     if (!selectedCandidate) return;
-    const promoted = await apiClient.promoteDetectedObject(
-      selectedCandidate.id,
-      {
-        project_id: selectedProjectId,
-        feature_code: featureCode,
-        feature_name: featureName,
-        projected_crs: projectedCrs,
-      }
-    );
-    setPromotedFeature(promoted);
-    setSessionFeatureIds([promoted.feature_id]);
-    setStep("kalibrasi");
+    setSavedLineMsg("Garis tersimpan");
   }
 
   async function handleExport() {
+    if (!selectedCandidate) return;
     setExporting(true);
-    setExportResult(null);
     try {
-      let targetFeatureIds = sessionFeatureIds;
-      if (targetFeatureIds.length === 0 && selectedCandidate) {
-        const promoted = await apiClient.promoteDetectedObject(
-          selectedCandidate.id,
-          {
-            project_id: selectedProjectId,
-            feature_code: featureCode,
-            feature_name: featureName,
-            projected_crs: projectedCrs,
-          }
-        );
-        setPromotedFeature(promoted);
-        targetFeatureIds = [promoted.feature_id];
-        setSessionFeatureIds(targetFeatureIds);
-      }
+      const res = await apiClient.exportCad({
+        pixel_points: selectedCandidate.pixel_points,
+        meters_per_pixel: metersPerPixel,
+        projected_crs: projectedCrs,
+        custom_filename: customFilename,
+        export_format: "dwg",
+      });
 
-      const res = await apiClient.exportProject(
-        selectedProjectId,
-        "dwg",
-        projectedCrs,
-        customFilename,
-        targetFeatureIds
-      );
-      setExportResult(res);
-
-      // Trigger direct browser download without showing extra notice banner
       const link = document.createElement("a");
       link.href = `${API_BASE_URL}${res.download_url}`;
       link.download = res.filename;
@@ -199,6 +112,28 @@ export function App() {
       setExporting(false);
     }
   }
+
+  const previewGeoJSON: GeoJSONFeatureCollection | null = selectedCandidate
+    ? {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            id: selectedCandidate.id,
+            geometry: selectedCandidate.geojson,
+            properties: {
+              feature_code: featureCode,
+              feature_name: featureName,
+              feature_type: selectedCandidate.object_type,
+              area_sqm: selectedCandidate.area_sqm,
+              perimeter_m: selectedCandidate.perimeter_m,
+              coordinate_system: "EPSG:4326",
+              validation_status: "ready",
+            },
+          },
+        ],
+      }
+    : null;
 
   return (
     <div className="app-shell">
@@ -229,26 +164,26 @@ export function App() {
           <div className="session-title">Status sesi</div>
           <ul>
             <li>
-              MySQL:{" "}
-              {health ? `✅ ${health.version}` : "❌ Tidak terhubung"}
+              API:{" "}
+              {health ? "✅ Aktif (Tanpa Database)" : "❌ Tidak terhubung"}
             </li>
             <li>
               Gambar:{" "}
               {uploadResult
-                ? `✅ ${uploadResult.original_filename} (Hal/Gbr #${uploadResult.selected_page})`
+                ? `✅ ${uploadResult.original_filename}`
                 : "—"}
             </li>
             <li>
               Kandidat:{" "}
-              {uploadResult ? `${uploadResult.detected_objects.length} poligon` : "—"}
+              {uploadResult
+                ? `${uploadResult.detected_objects.length} poligon`
+                : "—"}
             </li>
             <li>
-              Polygon final:{" "}
-              {promotedFeature
-                ? `✅ ${promotedFeature.feature_code}`
-                : geojson
-                  ? `${geojson.features.length} tersimpan`
-                  : "—"}
+              Sudut aktif:{" "}
+              {selectedCandidate
+                ? `${selectedCandidate.pixel_points.length} titik`
+                : "—"}
             </li>
             <li>
               Kalibrasi: {metersPerPixel} m/piksel ({projectedCrs})
@@ -263,10 +198,12 @@ export function App() {
             <h2>1. Digitasi Otomatis</h2>
             <div className="upload-bar">
               <label className="file-picker">
-                <span>{uploading ? "Memproses..." : "Upload PDF / Gambar Peta"}</span>
+                <span>
+                  {uploading ? "Memproses..." : "Upload Gambar Peta"}
+                </span>
                 <input
                   type="file"
-                  accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff"
+                  accept=".png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp"
                   onChange={handleFileChange}
                   disabled={uploading}
                 />
@@ -308,24 +245,24 @@ export function App() {
               <>
                 <div className="meta-strip">
                   <span>
-                    Sumber: <b>{uploadResult.source_mode}</b> (Gambar/Hal{" "}
-                    <b>#{uploadResult.selected_page}</b> dari{" "}
-                    {uploadResult.total_pages} halaman)
+                    File: <b>{uploadResult.original_filename}</b>
                   </span>
                   <span>
-                    Resolusi: {uploadResult.image_width} × {uploadResult.image_height} px
+                    Resolusi: {uploadResult.image_width} ×{" "}
+                    {uploadResult.image_height} px
                   </span>
                   <span>
-                    Terdeteksi: <b>{uploadResult.detected_objects.length}</b> poligon
+                    Terdeteksi: <b>{uploadResult.detected_objects.length}</b>{" "}
+                    poligon
                   </span>
                 </div>
 
                 <div className="compare-grid">
                   <div className="image-panel">
-                    <div className="image-caption">Gambar Asli (Target #{uploadResult.selected_page})</div>
+                    <div className="image-caption">Gambar Asli</div>
                     <img
                       src={`${API_BASE_URL}${uploadResult.original_image_url}`}
-                      alt="Gambar asli dari PDF"
+                      alt="Gambar peta asli"
                     />
                   </div>
                   <div className="image-panel">
@@ -340,7 +277,7 @@ export function App() {
                         points={selectedCandidate.pixel_points}
                         onChangePoints={handleUpdateCandidatePoints}
                         onSaveEdits={handleSaveEditedLines}
-                        saving={savingLines}
+                        saving={false}
                         savedMessage={savedLineMsg}
                       />
                     ) : (
@@ -366,7 +303,8 @@ export function App() {
             <h2>2. Pilih Polygon Kandidat</h2>
             {!uploadResult || uploadResult.detected_objects.length === 0 ? (
               <p className="muted">
-                Belum ada kandidat. Silakan upload PDF/Gambar pada langkah Digitasi Otomatis.
+                Belum ada kandidat. Silakan upload PDF/Gambar pada langkah
+                Digitasi Otomatis.
               </p>
             ) : (
               <div className="candidate-list">
@@ -379,12 +317,13 @@ export function App() {
                     onClick={() => setSelectedCandidate(cand)}
                   >
                     <div>
-                      <strong>Kandidat #{cand.index}</strong> ({cand.object_type})
+                      <strong>Kandidat #{cand.index}</strong> ({cand.object_type}
+                      )
                     </div>
                     <div>
                       Confidence: {(cand.confidence_score * 100).toFixed(1)}% ·
-                      Luas: {cand.area_sqm.toLocaleString("id-ID")} m² ·
-                      Vertex: {cand.pixel_points.length}
+                      Luas: {cand.area_sqm.toLocaleString("id-ID")} m² · Vertex:{" "}
+                      {cand.pixel_points.length}
                     </div>
                   </div>
                 ))}
@@ -395,7 +334,7 @@ export function App() {
 
         {step === "editor" && (
           <section className="content-card">
-            <h2>3. Polygon Editor & Simpan ke MySQL</h2>
+            <h2>3. Polygon Editor</h2>
             {!selectedCandidate ? (
               <p className="muted">Pilih kandidat poligon terlebih dahulu.</p>
             ) : (
@@ -417,9 +356,9 @@ export function App() {
                 <button
                   type="button"
                   className="primary-btn"
-                  onClick={handlePromote}
+                  onClick={() => setStep("kalibrasi")}
                 >
-                  Simpan Polygon Final ke Database
+                  Lanjut ke Kalibrasi &amp; CRS &rarr;
                 </button>
               </div>
             )}
@@ -428,7 +367,7 @@ export function App() {
 
         {step === "kalibrasi" && (
           <section className="content-card map-card">
-            <h2>4. Kalibrasi & CRS ({projectedCrs})</h2>
+            <h2>4. Kalibrasi &amp; CRS ({projectedCrs})</h2>
             <div className="upload-bar">
               <label className="inline-input">
                 Skala (meter / piksel)
@@ -452,7 +391,7 @@ export function App() {
               </label>
             </div>
             <div className="map-wrapper">
-              <MapViewer geojson={geojson} />
+              <MapViewer geojson={previewGeoJSON} />
             </div>
           </section>
         )}
@@ -478,23 +417,11 @@ export function App() {
                 type="button"
                 className="primary-btn"
                 onClick={handleExport}
-                disabled={exporting}
+                disabled={exporting || !selectedCandidate}
               >
                 {exporting ? "Mengekspor..." : "Export .DWG"}
               </button>
             </div>
-
-            {exportResult && (
-              <div className="export-result">
-                <button
-                  type="button"
-                  className="primary-btn"
-                  onClick={() => setStep("hasil")}
-                >
-                  Buka Layout Hasil Export &rarr;
-                </button>
-              </div>
-            )}
           </section>
         )}
 

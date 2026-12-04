@@ -1,4 +1,4 @@
-"""CAD (DWG/DXF) and GeoJSON export service using ezdxf and optional ODAFileConverter."""
+"""Stateless CAD (DWG/DXF) and GeoJSON export service using ezdxf."""
 
 import json
 import os
@@ -6,19 +6,17 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import ezdxf
 from pyproj import Transformer
-from shapely.geometry import shape
-
-from app.models.digitized_feature import DigitizedFeature
+from shapely.geometry import Polygon, mapping
 
 
 @dataclass
 class CadExportResult:
     file_path: Path
-    actual_format: str  # "dwg" | "dxf" | "geojson"
+    actual_format: str
     filename: str
     note: Optional[str] = None
 
@@ -36,16 +34,16 @@ def _find_oda_converter() -> Optional[Path]:
     return Path(which) if which else None
 
 
-def export_features_to_cad(
-    features: List[DigitizedFeature],
+def export_polygon_to_cad(
+    geojson_geom: dict,
     export_format: str,
     output_dir: Path,
     filename_stem: str,
     target_projected_crs: str = "EPSG:32748",
 ) -> CadExportResult:
     """
-    Export DigitizedFeature geometries to DXF (via ezdxf) or DWG (via ODAFileConverter
-    when installed, otherwise falls back to AutoCAD-compatible DXF with a clear note).
+    Export a polygon GeoJSON geometry directly to DXF (or DWG via ODAFileConverter
+    when installed) with blue LWPOLYLINE outlines on layer PARCEL_BOUNDARY.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     fmt = export_format.lower()
@@ -57,19 +55,9 @@ def export_features_to_cad(
             "features": [
                 {
                     "type": "Feature",
-                    "id": f.id,
-                    "geometry": json.loads(f.geometry_geojson),
-                    "properties": {
-                        "feature_code": f.feature_code,
-                        "feature_name": f.feature_name,
-                        "feature_type": f.feature_type,
-                        "area_sqm": f.area,
-                        "perimeter_m": f.perimeter,
-                        "coordinate_system": f.coordinate_system,
-                        "validation_status": f.validation_status.value,
-                    },
+                    "geometry": geojson_geom,
+                    "properties": {"coordinate_system": "EPSG:4326"},
                 }
-                for f in features
             ],
         }
         out_path.write_text(json.dumps(fc, indent=2), encoding="utf-8")
@@ -83,16 +71,17 @@ def export_features_to_cad(
 
     transformer = Transformer.from_crs("EPSG:4326", target_projected_crs, always_xy=True)
 
-    for feat in features:
-        geom = shape(json.loads(feat.geometry_geojson))
-        polys = [geom] if geom.geom_type == "Polygon" else list(geom.geoms)
-        for poly in polys:
-            ext_pts = [
-                transformer.transform(x, y) for x, y in poly.exterior.coords
-            ]
-            msp.add_lwpolyline(
-                ext_pts, close=True, dxfattribs={"layer": "PARCEL_BOUNDARY", "color": 5}
-            )
+    coords = geojson_geom.get("coordinates", [])
+    rings = (
+        [coords[0]]
+        if geojson_geom.get("type") == "Polygon" and coords
+        else [poly[0] for poly in coords if poly]
+    )
+    for ring in rings:
+        ext_pts = [transformer.transform(float(x), float(y)) for x, y in ring]
+        msp.add_lwpolyline(
+            ext_pts, close=True, dxfattribs={"layer": "PARCEL_BOUNDARY", "color": 5}
+        )
 
     dxf_path = output_dir / f"{filename_stem}.dxf"
     doc.saveas(str(dxf_path))
@@ -133,10 +122,41 @@ def export_features_to_cad(
             file_path=dxf_path,
             actual_format="dxf",
             filename=dxf_path.name,
-            note=(
-                "ODAFileConverter.exe tidak terpasang di sistem sehingga file CAD "
-                "diekspor dalam format .dxf (dapat langsung dibuka di AutoCAD dan Save As .dwg)."
-            ),
+            note=None,
         )
 
     raise ValueError(f"Unsupported export format: {export_format}")
+
+
+def compute_metric_stats(
+    pixel_points: List[Tuple[int, int]],
+    meters_per_pixel: float = 0.25,
+) -> Tuple[float, float]:
+    """Compute approximate area (m^2) and perimeter (m) from calibrated pixel points."""
+    if len(pixel_points) < 3:
+        return 0.0, 0.0
+    metric_pts = [(x * meters_per_pixel, y * meters_per_pixel) for x, y in pixel_points]
+    poly = Polygon(metric_pts)
+    return round(float(poly.area), 2), round(float(poly.length), 2)
+
+
+def geojson_from_pixels(
+    pixel_points: List[Tuple[int, int]],
+    meters_per_pixel: float = 0.25,
+    origin_lon: float = 106.8260,
+    origin_lat: float = -6.1750,
+) -> dict:
+    """Convert pixel vertices into a valid closed WGS84 GeoJSON Polygon."""
+    import numpy as np
+
+    deg_per_meter_lat = 1.0 / 111320.0
+    deg_per_meter_lon = 1.0 / (111320.0 * abs(np.cos(np.radians(origin_lat))))
+    ring = []
+    for px, py in pixel_points:
+        lon = origin_lon + (px * meters_per_pixel) * deg_per_meter_lon
+        lat = origin_lat - (py * meters_per_pixel) * deg_per_meter_lat
+        ring.append([float(lon), float(lat)])
+    if ring[0] != ring[-1]:
+        ring.append(ring[0])
+    poly = Polygon(ring)
+    return mapping(poly)

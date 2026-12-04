@@ -1,1 +1,0 @@
-"""Database seeders package."""
