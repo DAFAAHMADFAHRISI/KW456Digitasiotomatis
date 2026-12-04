@@ -102,8 +102,11 @@ export function App() {
         export_format: "dwg",
       });
 
+      const href = res.download_url.startsWith("blob:")
+        ? res.download_url
+        : `${API_BASE_URL}${res.download_url}`;
       const link = document.createElement("a");
-      link.href = `${API_BASE_URL}${res.download_url}`;
+      link.href = href;
       link.download = res.filename;
       document.body.appendChild(link);
       link.click();
@@ -164,8 +167,12 @@ export function App() {
           <div className="session-title">Status sesi</div>
           <ul>
             <li>
-              API:{" "}
-              {health ? "✅ Aktif (Tanpa Database)" : "❌ Tidak terhubung"}
+              Mode:{" "}
+              {health?.version === "browser"
+                ? "✅ Browser (Netlify)"
+                : health
+                  ? "✅ Server Lokal"
+                  : "Memeriksa..."}
             </li>
             <li>
               Gambar:{" "}
@@ -261,7 +268,11 @@ export function App() {
                   <div className="image-panel">
                     <div className="image-caption">Gambar Asli</div>
                     <img
-                      src={`${API_BASE_URL}${uploadResult.original_image_url}`}
+                      src={
+                        uploadResult.original_image_url.startsWith("blob:")
+                          ? uploadResult.original_image_url
+                          : `${API_BASE_URL}${uploadResult.original_image_url}`
+                      }
                       alt="Gambar peta asli"
                     />
                   </div>
@@ -271,7 +282,11 @@ export function App() {
                     </div>
                     {selectedCandidate ? (
                       <InteractivePolygonOverlay
-                        imageUrl={`${API_BASE_URL}${uploadResult.original_image_url}`}
+                        imageUrl={
+                          uploadResult.original_image_url.startsWith("blob:")
+                            ? uploadResult.original_image_url
+                            : `${API_BASE_URL}${uploadResult.original_image_url}`
+                        }
                         imageWidth={uploadResult.image_width}
                         imageHeight={uploadResult.image_height}
                         points={selectedCandidate.pixel_points}
