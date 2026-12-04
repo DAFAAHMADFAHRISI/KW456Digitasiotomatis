@@ -1,10 +1,9 @@
-"""PDF auto-selection of parcel map image and OpenCV black/yellow boundary detection."""
+"""OpenCV black/yellow boundary detection for uploaded map images."""
 
 from dataclasses import dataclass
 from typing import List, Tuple
 
 import cv2
-import fitz  # PyMuPDF
 import numpy as np
 
 
@@ -15,7 +14,7 @@ class ExtractedImageResult:
     height: int
     total_pages: int
     selected_index: int
-    source_mode: str  # "auto_embedded_image" | "auto_rendered_page" | "direct_image"
+    source_mode: str  # "direct_image"
 
 
 @dataclass
@@ -27,58 +26,6 @@ class DetectedCandidate:
     pixel_area: float
     pixel_perimeter: float
     priority_score: float = 0.0
-
-
-def extract_last_image_from_pdf(pdf_bytes: bytes) -> ExtractedImageResult:
-    """
-    Extract only the very last image in a PDF (last embedded image in document
-    order, or render the last page if the PDF has no embedded images).
-    """
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    try:
-        total_pages = len(doc)
-        if total_pages == 0:
-            raise ValueError("PDF tidak memiliki halaman.")
-
-        last_embedded: Tuple[int, bytes] | None = None
-        for page_idx in range(total_pages):
-            page = doc[page_idx]
-            for img_info in page.get_images(full=True):
-                xref = img_info[0]
-                extracted = doc.extract_image(xref)
-                raw = extracted.get("image") if extracted else None
-                if raw:
-                    last_embedded = (page_idx + 1, raw)
-
-        if last_embedded is not None:
-            selected_page, raw = last_embedded
-            arr = np.frombuffer(raw, dtype=np.uint8)
-            mat = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-            if mat is not None:
-                ok, png_buf = cv2.imencode(".png", mat)
-                if ok:
-                    h, w = mat.shape[:2]
-                    return ExtractedImageResult(
-                        image_bytes=png_buf.tobytes(),
-                        width=w,
-                        height=h,
-                        total_pages=total_pages,
-                        selected_index=selected_page,
-                        source_mode="last_embedded_image",
-                    )
-
-        last_page = doc[total_pages - 1]
-        pix = last_page.get_pixmap(dpi=200)
-        return ExtractedImageResult(
-            image_bytes=pix.tobytes("png"),
-            width=pix.width,
-            height=pix.height,
-            total_pages=total_pages,
-            selected_index=total_pages,
-            source_mode="last_rendered_page",
-        )
-    finally:
-        doc.close()
 
 
 def decode_direct_image(image_bytes: bytes) -> ExtractedImageResult:
