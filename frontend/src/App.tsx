@@ -142,9 +142,9 @@ export function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand-box">
-          <div className="brand-icon">LD</div>
+          <div className="brand-icon">B3</div>
           <div>
-            <div className="brand-title">LAND DIGITIZER</div>
+            <div className="brand-title">batch3SPG</div>
             <div className="brand-sub">Digitasi bidang tanah</div>
           </div>
         </div>
