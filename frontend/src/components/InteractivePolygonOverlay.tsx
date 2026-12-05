@@ -6,7 +6,6 @@ import {
   type PointerEvent,
   type SyntheticEvent,
 } from "react";
-import { detectParcelFromClick } from "../utils/clientVision";
 
 interface InteractivePolygonOverlayProps {
   imageUrl: string;
@@ -19,7 +18,7 @@ interface InteractivePolygonOverlayProps {
   savedMessage: string | null;
 }
 
-type EditorMode = "edit" | "floodfill" | "draw";
+type EditorMode = "edit" | "draw";
 
 export function InteractivePolygonOverlay({
   imageUrl,
@@ -39,21 +38,22 @@ export function InteractivePolygonOverlay({
   const [mode, setMode] = useState<EditorMode>("edit");
   const [draftPoints, setDraftPoints] = useState<[number, number][]>([]);
   const [history, setHistory] = useState<[number, number][][]>([]);
-  const [fillError, setFillError] = useState<string | null>(null);
   const [brightness, setBrightness] = useState(100);
   const [contrast, setContrast] = useState(100);
+  const [zoom, setZoom] = useState(1);
 
   useEffect(() => {
     setBrightness(100);
     setContrast(100);
+    setZoom(1);
     setMode("edit");
     setDraftPoints([]);
     setHistory([]);
   }, [imageUrl]);
 
-  const strokeWidth = Math.max(3, Math.round(imageWidth * 0.0028));
-  const vertexRadius = Math.max(8, Math.round(imageWidth * 0.0065));
-  const midRadius = Math.max(6, Math.round(imageWidth * 0.0045));
+  const strokeWidth = Math.max(2, Math.round((imageWidth * 0.0028) / zoom));
+  const vertexRadius = Math.max(5, Math.round((imageWidth * 0.0065) / zoom));
+  const midRadius = Math.max(4, Math.round((imageWidth * 0.0045) / zoom));
 
   function handleImageLoad(e: SyntheticEvent<HTMLImageElement>) {
     try {
@@ -127,34 +127,15 @@ export function InteractivePolygonOverlay({
     onChangePoints(prevPts);
   }
 
-  async function handleSvgClick(e: MouseEvent<SVGSVGElement>) {
+  function handleSvgClick(e: MouseEvent<SVGSVGElement>) {
+    if (mode !== "draw") return;
     const coords = clientToImageCoords(e.clientX, e.clientY);
     if (!coords) return;
 
-    if (mode === "floodfill") {
-      setFillError(null);
-      try {
-        const nextPts = await detectParcelFromClick(
-          imageUrl,
-          coords[0],
-          coords[1]
-        );
-        commitPointsWithHistory(nextPts);
-        setMode("edit");
-      } catch (err) {
-        setFillError(
-          err instanceof Error ? err.message : "Gagal mendeteksi bidang."
-        );
-      }
-      return;
-    }
-
-    if (mode === "draw") {
-      const next = [...draftPoints, coords];
-      setDraftPoints(next);
-      if (next.length >= 3) {
-        onChangePoints(next);
-      }
+    const next = [...draftPoints, coords];
+    setDraftPoints(next);
+    if (next.length >= 3) {
+      onChangePoints(next);
     }
   }
 
@@ -203,11 +184,9 @@ export function InteractivePolygonOverlay({
     <div className="interactive-overlay-wrap">
       <div className="overlay-toolbar">
         <span className="muted-sm">
-          {mode === "floodfill"
-            ? "Klik di area putih dalam bidang tanah untuk deteksi otomatis"
-            : mode === "draw"
-              ? `Klik titik sudut bidang (${draftPoints.length} titik), lalu klik Selesai Gambar`
-              : "Geser titik biru untuk edit · Klik (+) tambah sudut · Klik kanan hapus sudut"}
+          {mode === "draw"
+            ? `Klik titik sudut bidang (${draftPoints.length} titik), lalu klik Selesai Gambar`
+            : "Geser titik biru untuk edit · Klik (+) tambah sudut · Klik kanan hapus sudut"}
         </span>
         <div className="overlay-actions">
           {savedMessage && <span className="saved-pill">{savedMessage}</span>}
@@ -221,20 +200,8 @@ export function InteractivePolygonOverlay({
           </button>
           <button
             type="button"
-            className={mode === "floodfill" ? "primary-btn" : "secondary-btn"}
-            onClick={() => {
-              setFillError(null);
-              setDraftPoints([]);
-              setMode((m) => (m === "floodfill" ? "edit" : "floodfill"));
-            }}
-          >
-            {mode === "floodfill" ? "Batal Klik Bidang" : "Klik Dalam Bidang"}
-          </button>
-          <button
-            type="button"
             className={mode === "draw" ? "primary-btn" : "secondary-btn"}
             onClick={() => {
-              setFillError(null);
               if (mode === "draw") {
                 if (draftPoints.length >= 3) {
                   commitPointsWithHistory(draftPoints);
@@ -259,8 +226,6 @@ export function InteractivePolygonOverlay({
           </button>
         </div>
       </div>
-
-      {fillError && <div className="alert-err">{fillError}</div>}
 
       <div className="brightness-bar">
         <label className="slider-label">
@@ -298,91 +263,124 @@ export function InteractivePolygonOverlay({
         >
           {brightness > 110 ? "Reset Cahaya" : "Terangkan"}
         </button>
+
+        <div className="zoom-controls">
+          <button
+            type="button"
+            className="secondary-btn"
+            title="Zoom Out"
+            onClick={() => setZoom((z) => Math.max(1, Number((z - 0.25).toFixed(2))))}
+            disabled={zoom <= 1}
+          >
+            -
+          </button>
+          <span className="muted-sm">{Math.round(zoom * 100)}%</span>
+          <button
+            type="button"
+            className="secondary-btn"
+            title="Zoom In"
+            onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
+            disabled={zoom >= 4}
+          >
+            +
+          </button>
+          {zoom > 1 && (
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={() => setZoom(1)}
+            >
+              Reset
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="svg-stage">
-        <img
-          src={imageUrl}
-          alt="Deteksi Poligon Biru"
-          className="stage-img"
-          crossOrigin="anonymous"
-          onLoad={handleImageLoad}
-          style={{
-            filter: `brightness(${brightness}%) contrast(${contrast}%)`,
-          }}
-        />
-        <svg
-          ref={svgRef}
-          viewBox={`0 0 ${imageWidth} ${imageHeight}`}
-          preserveAspectRatio="none"
-          className={`stage-svg ${mode !== "edit" ? "crosshair-mode" : ""}`}
-          onClick={handleSvgClick}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerLeave={handlePointerUp}
-        >
-          {activePoints.length >= 3 && (
-            <polygon
-              points={pointsAttr}
-              fill="rgba(37, 99, 235, 0.14)"
-              stroke="#2563eb"
-              strokeWidth={strokeWidth}
-            />
-          )}
+      <div className="svg-viewport">
+        <div className="svg-stage" style={{ width: `${zoom * 100}%` }}>
+          <img
+            src={imageUrl}
+            alt="Deteksi Poligon Biru"
+            className="stage-img"
+            crossOrigin="anonymous"
+            onLoad={handleImageLoad}
+            style={{
+              filter: `brightness(${brightness}%) contrast(${contrast}%)`,
+            }}
+          />
+          <svg
+            ref={svgRef}
+            viewBox={`0 0 ${imageWidth} ${imageHeight}`}
+            preserveAspectRatio="none"
+            className={`stage-svg ${mode !== "edit" ? "crosshair-mode" : ""}`}
+            onClick={handleSvgClick}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerLeave={handlePointerUp}
+          >
+            {activePoints.length >= 3 && (
+              <polygon
+                points={pointsAttr}
+                fill="rgba(37, 99, 235, 0.14)"
+                stroke="#2563eb"
+                strokeWidth={strokeWidth}
+              />
+            )}
 
-          {mode === "draw" && activePoints.length === 2 && (
-            <polyline
-              points={pointsAttr}
-              fill="none"
-              stroke="#2563eb"
-              strokeWidth={strokeWidth}
-            />
-          )}
+            {mode === "draw" && activePoints.length === 2 && (
+              <polyline
+                points={pointsAttr}
+                fill="none"
+                stroke="#2563eb"
+                strokeWidth={strokeWidth}
+              />
+            )}
 
-          {mode === "edit" &&
-            activePoints.map((pt, idx) => {
-              const nextPt = activePoints[(idx + 1) % activePoints.length];
-              const mx = (pt[0] + nextPt[0]) / 2;
-              const my = (pt[1] + nextPt[1]) / 2;
-              return (
-                <circle
-                  key={`mid-${idx}`}
-                  cx={mx}
-                  cy={my}
-                  r={midRadius}
-                  fill="#ffffff"
-                  stroke="#2563eb"
-                  strokeWidth={Math.max(2, strokeWidth * 0.6)}
-                  className="mid-handle"
-                  onClick={() => handleAddMidpoint(idx)}
-                />
-              );
-            })}
+            {mode === "edit" &&
+              activePoints.map((pt, idx) => {
+                const nextPt = activePoints[(idx + 1) % activePoints.length];
+                const mx = (pt[0] + nextPt[0]) / 2;
+                const my = (pt[1] + nextPt[1]) / 2;
+                return (
+                  <circle
+                    key={`mid-${idx}`}
+                    cx={mx}
+                    cy={my}
+                    r={midRadius}
+                    fill="#ffffff"
+                    stroke="#2563eb"
+                    strokeWidth={Math.max(2, strokeWidth * 0.6)}
+                    className="mid-handle"
+                    onClick={() => handleAddMidpoint(idx)}
+                  />
+                );
+              })}
 
-          {activePoints.map(([x, y], idx) => (
-            <circle
-              key={`v-${idx}`}
-              cx={x}
-              cy={y}
-              r={vertexRadius}
-              fill="#2563eb"
-              stroke="#ffffff"
-              strokeWidth={Math.max(2, strokeWidth * 0.7)}
-              className="vertex-handle"
-              onPointerDown={(e) => {
-                if (mode !== "edit") return;
-                e.stopPropagation();
-                (e.target as Element).setPointerCapture?.(e.pointerId);
-                setDragStartSnapshot(points);
-                setDraggingIdx(idx);
-              }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                handleRemoveVertex(idx);
-              }}
-            />
-          ))}
-        </svg>
+            {activePoints.map(([x, y], idx) => (
+              <circle
+                key={`v-${idx}`}
+                cx={x}
+                cy={y}
+                r={vertexRadius}
+                fill="#2563eb"
+                stroke="#ffffff"
+                strokeWidth={Math.max(2, strokeWidth * 0.7)}
+                className="vertex-handle"
+                onPointerDown={(e) => {
+                  if (mode !== "edit") return;
+                  e.stopPropagation();
+                  (e.target as Element).setPointerCapture?.(e.pointerId);
+                  setDragStartSnapshot(points);
+                  setDraggingIdx(idx);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  handleRemoveVertex(idx);
+                }}
+              />
+            ))}
+          </svg>
+        </div>
       </div>
     </div>
   );

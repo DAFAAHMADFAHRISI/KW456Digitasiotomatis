@@ -441,6 +441,44 @@ body {
   font-weight: 600;
 }
 
+.svg-scroll-viewport {
+  width: 100%;
+  max-height: 560px;
+  overflow: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}
+
+.zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.zoom-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #334155;
+  min-width: 38px;
+  text-align: center;
+}
+
+.svg-viewport {
+  width: 100%;
+  max-height: 540px;
+  overflow: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
 .svg-stage {
   position: relative;
   width: 100%;
@@ -487,6 +525,21 @@ body {
 .slider-label input[type="range"] {
   width: 90px;
   accent-color: #b45309;
+}
+
+.zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.svg-viewport {
+  width: 100%;
+  max-height: 540px;
+  overflow: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
 }
 
 .vertex-handle {
