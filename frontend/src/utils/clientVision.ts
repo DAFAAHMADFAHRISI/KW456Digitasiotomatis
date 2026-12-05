@@ -54,6 +54,70 @@ function dilateMask(
   return out;
 }
 
+function fillClosedLoops(
+  borderMask: Uint8Array,
+  w: number,
+  h: number
+): Uint8Array {
+  // Flood-fill from all 4 image edges to find exterior background;
+  // anything NOT exterior and NOT border is an enclosed parcel interior!
+  const exterior = new Uint8Array(w * h);
+  const queue: number[] = [];
+
+  for (let x = 0; x < w; x++) {
+    if (!borderMask[x]) {
+      exterior[x] = 1;
+      queue.push(x);
+    }
+    const bot = (h - 1) * w + x;
+    if (!borderMask[bot] && !exterior[bot]) {
+      exterior[bot] = 1;
+      queue.push(bot);
+    }
+  }
+  for (let y = 1; y < h - 1; y++) {
+    const left = y * w;
+    if (!borderMask[left] && !exterior[left]) {
+      exterior[left] = 1;
+      queue.push(left);
+    }
+    const right = y * w + (w - 1);
+    if (!borderMask[right] && !exterior[right]) {
+      exterior[right] = 1;
+      queue.push(right);
+    }
+  }
+
+  for (let q = 0; q < queue.length; q++) {
+    const idx = queue[q];
+    const x = idx % w;
+    if (x > 0 && !borderMask[idx - 1] && !exterior[idx - 1]) {
+      exterior[idx - 1] = 1;
+      queue.push(idx - 1);
+    }
+    if (x < w - 1 && !borderMask[idx + 1] && !exterior[idx + 1]) {
+      exterior[idx + 1] = 1;
+      queue.push(idx + 1);
+    }
+    if (idx >= w && !borderMask[idx - w] && !exterior[idx - w]) {
+      exterior[idx - w] = 1;
+      queue.push(idx - w);
+    }
+    if (idx + w < w * h && !borderMask[idx + w] && !exterior[idx + w]) {
+      exterior[idx + w] = 1;
+      queue.push(idx + w);
+    }
+  }
+
+  const interior = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    if (!exterior[i] && !borderMask[i]) {
+      interior[i] = 1;
+    }
+  }
+  return interior;
+}
+
 function erodeMask(
   src: Uint8Array,
   w: number,
@@ -192,6 +256,341 @@ function traceOuterBoundary(
   return boundary;
 }
 
+function simplifyParcelPolygon(
+  pts: [number, number][],
+  imgDiag: number
+): [number, number][] {
+  if (pts.length <= 3) return pts;
+
+  const minEdge = Math.max(6, imgDiag * 0.025);
+  const merged: [number, number][] = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const dx = pts[i][0] - merged[merged.length - 1][0];
+    const dy = pts[i][1] - merged[merged.length - 1][1];
+    if (Math.hypot(dx, dy) >= minEdge) {
+      merged.push(pts[i]);
+    }
+  }
+  if (merged.length > 3) {
+    const dx = merged[0][0] - merged[merged.length - 1][0];
+    const dy = merged[0][1] - merged[merged.length - 1][1];
+    if (Math.hypot(dx, dy) < minEdge) {
+      merged.pop();
+    }
+  }
+  if (merged.length <= 3) return merged;
+
+  const cosThresh = Math.cos((12 * Math.PI) / 180);
+  const cleaned: [number, number][] = [];
+  const n = merged.length;
+  for (let i = 0; i < n; i++) {
+    const pPrev = merged[(i - 1 + n) % n];
+    const pCurr = merged[i];
+    const pNext = merged[(i + 1) % n];
+    const v1x = pCurr[0] - pPrev[0];
+    const v1y = pCurr[1] - pPrev[1];
+    const v2x = pNext[0] - pCurr[0];
+    const v2y = pNext[1] - pCurr[1];
+    const n1 = Math.hypot(v1x, v1y);
+    const n2 = Math.hypot(v2x, v2y);
+    if (n1 === 0 || n2 === 0) continue;
+    const cosAng = (v1x * v2x + v1y * v2y) / (n1 * n2);
+    if (cosAng < cosThresh) {
+      cleaned.push(pCurr);
+    }
+  }
+  return cleaned.length >= 3 ? cleaned : merged;
+}
+
+function fitLinePca(
+  pts: [number, number][]
+): [number, number, number] | null {
+  if (pts.length < 6) return null;
+  let active = pts;
+  let a = 0;
+  let b = 1;
+  let c = 0;
+
+  for (let iter = 0; iter < 2; iter++) {
+    let mx = 0;
+    let my = 0;
+    for (const [x, y] of active) {
+      mx += x;
+      my += y;
+    }
+    mx /= active.length;
+    my /= active.length;
+
+    let cxx = 0;
+    let cxy = 0;
+    let cyy = 0;
+    for (const [x, y] of active) {
+      const dx = x - mx;
+      const dy = y - my;
+      cxx += dx * dx;
+      cxy += dx * dy;
+      cyy += dy * dy;
+    }
+
+    // Normal eigenvector for smallest eigenvalue of 2x2 symmetric covariance
+    const trace = cxx + cyy;
+    const det = cxx * cyy - cxy * cxy;
+    const disc = Math.sqrt(Math.max(0, (trace * trace) / 4 - det));
+    const lambdaMin = trace / 2 - disc;
+
+    let nx = cxy;
+    let ny = lambdaMin - cxx;
+    if (Math.hypot(nx, ny) < 1e-9) {
+      nx = lambdaMin - cyy;
+      ny = cxy;
+    }
+    const norm = Math.hypot(nx, ny) || 1;
+    a = nx / norm;
+    b = ny / norm;
+    c = -(a * mx + b * my);
+
+    const dists = active.map(([x, y]) => Math.abs(a * x + b * y + c));
+    const sorted = [...dists].sort((u, v) => u - v);
+    const med = sorted[Math.floor(sorted.length / 2)] || 0;
+    const tol = Math.max(2.5, med * 2.2);
+    const inliers = active.filter((_, idx) => dists[idx] <= tol);
+    if (inliers.length < 6) break;
+    active = inliers;
+  }
+  return [a, b, c];
+}
+
+function intersectLines(
+  l1: [number, number, number],
+  l2: [number, number, number]
+): [number, number] | null {
+  const [a1, b1, c1] = l1;
+  const [a2, b2, c2] = l2;
+  const det = a1 * b2 - a2 * b1;
+  if (Math.abs(det) < 1e-4) return null;
+  return [(b1 * c2 - b2 * c1) / det, (c1 * a2 - c2 * a1) / det];
+}
+
+function snapPolygonToLines(
+  pts: [number, number][],
+  boundaryMask: Uint8Array,
+  w: number,
+  h: number
+): [number, number][] {
+  const n = pts.length;
+  if (n < 3) return pts;
+
+  const diag = Math.hypot(w, h);
+  const corridor = Math.max(5, Math.round(Math.min(w, h) * 0.012));
+  const lines: ([number, number, number] | null)[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % n];
+    const ex = p2[0] - p1[0];
+    const ey = p2[1] - p1[1];
+    const edgeLen = Math.hypot(ex, ey);
+    if (edgeLen < 12) {
+      lines.push(null);
+      continue;
+    }
+
+    const sx1 = p1[0] + 0.12 * ex;
+    const sy1 = p1[1] + 0.12 * ey;
+    const sx2 = p1[0] + 0.88 * ex;
+    const sy2 = p1[1] + 0.88 * ey;
+    const segX = sx2 - sx1;
+    const segY = sy2 - sy1;
+    const segLen = Math.hypot(segX, segY) || 1;
+    const segLen2 = segLen * segLen;
+
+    const x0 = Math.max(0, Math.floor(Math.min(sx1, sx2) - corridor));
+    const x1 = Math.min(w - 1, Math.ceil(Math.max(sx1, sx2) + corridor));
+    const y0 = Math.max(0, Math.floor(Math.min(sy1, sy2) - corridor));
+    const y1 = Math.min(h - 1, Math.ceil(Math.max(sy1, sy2) + corridor));
+
+    const inCorridor: [number, number][] = [];
+    for (let yy = y0; yy <= y1; yy++) {
+      const row = yy * w;
+      for (let xx = x0; xx <= x1; xx++) {
+        if (!boundaryMask[row + xx]) continue;
+        const dx = xx - sx1;
+        const dy = yy - sy1;
+        const t = (dx * segX + dy * segY) / segLen2;
+        if (t < 0 || t > 1) continue;
+        const perp = Math.abs(dx * segY - dy * segX) / segLen;
+        if (perp <= corridor) {
+          inCorridor.push([xx, yy]);
+        }
+      }
+    }
+    lines.push(fitLinePca(inCorridor));
+  }
+
+  const maxShift = Math.max(18, diag * 0.06);
+  const snapped: [number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    const lPrev = lines[(i - 1 + n) % n];
+    const lCurr = lines[i];
+    const orig = pts[i];
+    if (lPrev && lCurr) {
+      const inter = intersectLines(lPrev, lCurr);
+      if (inter) {
+        const [ix, iy] = inter;
+        const shift = Math.hypot(ix - orig[0], iy - orig[1]);
+        if (ix >= 0 && ix < w && iy >= 0 && iy < h && shift <= maxShift) {
+          snapped.push([Math.round(ix), Math.round(iy)]);
+          continue;
+        }
+      }
+    }
+    snapped.push(orig);
+  }
+  return snapped;
+}
+
+function autoEnhanceImageData(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number
+): void {
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < w * h; i += 4) {
+    sum += 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+    count++;
+  }
+  const meanLum = sum / Math.max(1, count);
+
+  // Only brighten genuinely dark scans; never stretch normal/cream paper (would create false yellow)
+  if (meanLum >= 115) return;
+
+  const gamma = Math.max(0.55, Math.min(0.8, meanLum / 150));
+  for (let i = 0; i < w * h; i++) {
+    const idx = i * 4;
+    data[idx] = Math.round(Math.pow(data[idx] / 255, gamma) * 255);
+    data[idx + 1] = Math.round(Math.pow(data[idx + 1] / 255, gamma) * 255);
+    data[idx + 2] = Math.round(Math.pow(data[idx + 2] / 255, gamma) * 255);
+  }
+}
+
+export async function detectParcelFromClick(
+  imageUrl: string,
+  clickX: number,
+  clickY: number
+): Promise<[number, number][]> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.crossOrigin = "anonymous";
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("Gagal memuat gambar untuk FloodFill."));
+    el.src = imageUrl;
+  });
+
+  const origW = img.naturalWidth;
+  const origH = img.naturalHeight;
+  const maxDim = 800;
+  const scale = Math.min(1, maxDim / Math.max(origW, origH));
+  const w = Math.max(1, Math.round(origW * scale));
+  const h = Math.max(1, Math.round(origH * scale));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d")!;
+  ctx.drawImage(img, 0, 0, w, h);
+  const { data } = ctx.getImageData(0, 0, w, h);
+  autoEnhanceImageData(data, w, h);
+
+  // Estimate paper background luminance so faint grey/red/yellow lines are caught
+  const lumSamples: number[] = [];
+  for (let i = 0; i < w * h; i += 8) {
+    const r = data[i * 4];
+    const g = data[i * 4 + 1];
+    const b = data[i * 4 + 2];
+    lumSamples.push(0.299 * r + 0.587 * g + 0.114 * b);
+  }
+  lumSamples.sort((a, b) => a - b);
+  const bgLum = lumSamples[Math.floor(lumSamples.length * 0.75)] || 245;
+  const lineLumThresh = Math.min(225, bgLum - 20);
+
+  const barrier = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const r = data[i * 4];
+    const g = data[i * 4 + 1];
+    const b = data[i * 4 + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const [hh, ss, vv] = rgbToHsv(r, g, b);
+    const isColoredLine = ss >= 20 && vv >= 90 && (hh >= 12 && hh <= 50 || hh <= 12 || hh >= 160);
+    if (lum < lineLumThresh || isColoredLine) {
+      barrier[i] = 1;
+    }
+  }
+
+  const sx = Math.max(0, Math.min(w - 1, Math.round(clickX * scale)));
+  const sy = Math.max(0, Math.min(h - 1, Math.round(clickY * scale)));
+  const startIdx = sy * w + sx;
+  const maxRegion = Math.floor(w * h * 0.65);
+
+  let region: Uint8Array | null = null;
+  for (const rad of [2, 3, 5]) {
+    const sealed = dilateMask(barrier, w, h, rad);
+    if (sealed[startIdx]) continue;
+
+    const candidateRegion = new Uint8Array(w * h);
+    const queue = [startIdx];
+    candidateRegion[startIdx] = 1;
+    let leaked = false;
+
+    for (let q = 0; q < queue.length; q++) {
+      if (queue.length > maxRegion) {
+        leaked = true;
+        break;
+      }
+      const idx = queue[q];
+      const x = idx % w;
+      if (x > 0 && !sealed[idx - 1] && !candidateRegion[idx - 1]) {
+        candidateRegion[idx - 1] = 1;
+        queue.push(idx - 1);
+      }
+      if (x < w - 1 && !sealed[idx + 1] && !candidateRegion[idx + 1]) {
+        candidateRegion[idx + 1] = 1;
+        queue.push(idx + 1);
+      }
+      if (idx >= w && !sealed[idx - w] && !candidateRegion[idx - w]) {
+        candidateRegion[idx - w] = 1;
+        queue.push(idx - w);
+      }
+      if (idx + w < w * h && !sealed[idx + w] && !candidateRegion[idx + w]) {
+        candidateRegion[idx + w] = 1;
+        queue.push(idx + w);
+      }
+    }
+
+    if (!leaked && queue.length >= 40) {
+      region = dilateMask(candidateRegion, w, h, rad);
+      break;
+    }
+  }
+
+  if (!region) {
+    throw new Error(
+      "Area terbuka (bocor keluar bidang). Coba klik di area putih lain di dalam kotak."
+    );
+  }
+
+  const rawBoundary = traceOuterBoundary(region, w, h);
+  if (rawBoundary.length < 12) {
+    throw new Error("Bidang terlalu kecil atau tidak valid.");
+  }
+
+  const peri = polygonPerimeter(rawBoundary);
+  const rawSimplified = douglasPeucker(rawBoundary, Math.max(3, peri * 0.01));
+  const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h));
+  const snapped = snapPolygonToLines(simplified, barrier, w, h);
+  return snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]);
+}
+
 function pixelsToGeojson(
   pts: [number, number][],
   metersPerPixel: number
@@ -235,11 +634,12 @@ export async function detectImageInBrowser(
   const ctx = canvas.getContext("2d")!;
   ctx.drawImage(img, 0, 0, w, h);
   const { data } = ctx.getImageData(0, 0, w, h);
+  autoEnhanceImageData(data, w, h);
 
   const imgArea = w * h;
   const stages: [number, number, number][] = [
-    [38, 110, Math.max(1, Math.round(Math.min(w, h) * 0.004))],
-    [24, 120, Math.max(2, Math.round(Math.min(w, h) * 0.007))],
+    [35, 110, Math.max(2, Math.round(Math.min(w, h) * 0.005))],
+    [20, 115, Math.max(3, Math.round(Math.min(w, h) * 0.01))],
   ];
 
   const detected: DetectedObjectItem[] = [];
@@ -247,26 +647,51 @@ export async function detectImageInBrowser(
   for (const [sMin, vMin, rad] of stages) {
     const yellowMask = new Uint8Array(w * h);
     const vividMask = new Uint8Array(w * h);
+    const boundaryMask = new Uint8Array(w * h);
     let yellowCount = 0;
 
     for (let i = 0; i < w * h; i++) {
-      const [hh, ss, vv] = rgbToHsv(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
-      if (hh >= 15 && hh <= 45 && ss >= sMin && vv >= vMin) {
+      const r = data[i * 4];
+      const g = data[i * 4 + 1];
+      const b = data[i * 4 + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const [hh, ss, vv] = rgbToHsv(r, g, b);
+      if (hh >= 14 && hh <= 48 && ss >= sMin && vv >= vMin) {
         yellowMask[i] = 1;
+        boundaryMask[i] = 1;
         yellowCount++;
-        if (ss >= 75 && vv >= 130) vividMask[i] = 1;
+        if (ss >= 65 && vv >= 120) vividMask[i] = 1;
+      } else if (lum < 125) {
+        boundaryMask[i] = 1;
       }
     }
-    if (yellowCount < imgArea * 0.001) continue;
+    if (yellowCount < imgArea * 0.0008) continue;
 
-    const closed = erodeMask(dilateMask(yellowMask, w, h, rad), w, h, rad);
+    // Close tiny gaps in yellow border, then fill enclosed loops from exterior!
+    const dilatedYellow = dilateMask(yellowMask, w, h, rad);
+    const filledInteriors = fillClosedLoops(dilatedYellow, w, h);
 
-    // Connected components on closed mask
+    // Combine filled interiors (expanded back by rad to touch the yellow centerline) OR solid yellow blobs
+    const targetMask = new Uint8Array(w * h);
+    const expandedInterior = dilateMask(filledInteriors, w, h, Math.max(1, rad - 1));
+    const erodedYellow = erodeMask(dilatedYellow, w, h, rad);
+    let anyInterior = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (expandedInterior[i]) {
+        targetMask[i] = 1;
+        anyInterior++;
+      }
+    }
+    if (anyInterior < imgArea * 0.015) {
+      for (let i = 0; i < w * h; i++) targetMask[i] = erodedYellow[i];
+    }
+
+    // Connected components on targetMask
     const visited = new Uint8Array(w * h);
     const candidates: { pts: [number, number][]; area: number; score: number }[] = [];
 
     for (let start = 0; start < w * h; start++) {
-      if (!closed[start] || visited[start]) continue;
+      if (!targetMask[start] || visited[start]) continue;
       const queue = [start];
       visited[start] = 1;
       const compPixels: number[] = [];
@@ -284,7 +709,7 @@ export async function detectImageInBrowser(
 
         const neighbors = [idx - 1, idx + 1, idx - w, idx + w];
         for (const n of neighbors) {
-          if (n >= 0 && n < w * h && closed[n] && !visited[n]) {
+          if (n >= 0 && n < w * h && targetMask[n] && !visited[n]) {
             const nx = n % w;
             if (Math.abs(nx - x) <= 1) {
               visited[n] = 1;
@@ -308,17 +733,19 @@ export async function detectImageInBrowser(
       if (rawBoundary.length < 12) continue;
 
       const peri = polygonPerimeter(rawBoundary);
-      const simplified = douglasPeucker(rawBoundary, Math.max(3, peri * 0.01));
-      if (simplified.length < 3) continue;
+      const rawSimplified = douglasPeucker(rawBoundary, Math.max(3, peri * 0.01));
+      if (rawSimplified.length < 3) continue;
 
-      const polyArea = polygonArea(simplified);
+      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h));
+      const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
+      const polyArea = polygonArea(snapped);
       if (polyArea < imgArea * 0.02) continue;
 
       const hollowFactor = Math.max(0.25, 1.15 - compPixels.length / Math.max(1, polyArea));
       const vividRatio = vividHits / Math.max(1, compPixels.length);
       const score = vividRatio * 100 * hollowFactor * Math.pow(polyArea / imgArea, 0.25);
 
-      const scaledPts: [number, number][] = simplified.map(([x, y]) => [
+      const scaledPts: [number, number][] = snapped.map(([x, y]) => [
         Math.round(x / scale),
         Math.round(y / scale),
       ]);
@@ -344,6 +771,110 @@ export async function detectImageInBrowser(
       });
       break;
     }
+  }
+
+  // Fallback: thick black border detection via enclosed-loop fill & border-darkness scoring
+  if (detected.length === 0) {
+    const dark = new Uint8Array(w * h);
+    const boundaryMask = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      const lum =
+        0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+      if (lum < 115) {
+        dark[i] = 1;
+        boundaryMask[i] = 1;
+      } else if (lum < 145) {
+        boundaryMask[i] = 1;
+      }
+    }
+
+    const closeRad = Math.max(1, Math.round(Math.min(w, h) * 0.004));
+    const sealedDark = dilateMask(dark, w, h, closeRad);
+    const filledInteriors = fillClosedLoops(sealedDark, w, h);
+    const targetBlack = dilateMask(filledInteriors, w, h, closeRad);
+
+    const visited = new Uint8Array(w * h);
+    const blackCands: { pts: [number, number][]; area: number; score: number }[] = [];
+
+    for (let start = 0; start < w * h; start++) {
+      if (!targetBlack[start] || visited[start]) continue;
+      const queue = [start];
+      visited[start] = 1;
+      const compPixels: number[] = [];
+      let minX = w, minY = h, maxX = 0, maxY = 0;
+
+      for (let q = 0; q < queue.length; q++) {
+        const idx = queue[q];
+        compPixels.push(idx);
+        const x = idx % w;
+        const y = (idx - x) / w;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+
+        for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
+          if (n >= 0 && n < w * h && targetBlack[n] && !visited[n]) {
+            if (Math.abs((n % w) - x) <= 1) {
+              visited[n] = 1;
+              queue.push(n);
+            }
+          }
+        }
+      }
+
+      const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
+      if (bboxArea < imgArea * 0.02 || bboxArea > imgArea * 0.85) continue;
+
+      const compMask = new Uint8Array(w * h);
+      for (const p of compPixels) compMask[p] = 1;
+      const rawBoundary = traceOuterBoundary(compMask, w, h);
+      if (rawBoundary.length < 12) continue;
+
+      // Score by how dark/thick the border pixels are along this boundary
+      let darkHits = 0;
+      for (const [bx, by] of rawBoundary) {
+        const bIdx = by * w + bx;
+        if (dark[bIdx]) darkHits++;
+      }
+      const darkRatio = darkHits / Math.max(1, rawBoundary.length);
+
+      const peri = polygonPerimeter(rawBoundary);
+      const rawSimplified = douglasPeucker(rawBoundary, Math.max(4, peri * 0.012));
+      if (rawSimplified.length < 3) continue;
+
+      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h));
+      const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
+      const polyArea = polygonArea(snapped);
+      if (polyArea < imgArea * 0.02) continue;
+
+      const score = darkRatio * 100 * Math.pow(polyArea / imgArea, 0.35);
+      blackCands.push({
+        pts: snapped.map(([x, y]) => [
+          Math.round(x / scale),
+          Math.round(y / scale),
+        ]),
+        area: polyArea / (scale * scale),
+        score,
+      });
+    }
+
+    blackCands.sort((a, b) => b.score - a.score);
+    blackCands.slice(0, 5).forEach((c, idx) => {
+      const periPx = polygonPerimeter(c.pts);
+      detected.push({
+        id: idx + 1,
+        index: idx + 1,
+        object_type: "land_parcel",
+        confidence_score: 0.91,
+        pixel_points: c.pts,
+        pixel_area: Math.round(c.area),
+        area_sqm: Number((c.area * metersPerPixel * metersPerPixel).toFixed(2)),
+        perimeter_m: Number((periPx * metersPerPixel).toFixed(2)),
+        geojson: pixelsToGeojson(c.pts, metersPerPixel),
+        validation_status: "ready",
+      });
+    });
   }
 
   return {

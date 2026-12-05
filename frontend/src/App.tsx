@@ -73,8 +73,29 @@ export function App() {
   }
 
   function handleUpdateCandidatePoints(nextPoints: [number, number][]) {
-    if (!selectedCandidate || !uploadResult) return;
+    if (!uploadResult) return;
     setSavedLineMsg(null);
+    if (!selectedCandidate) {
+      const created: DetectedObjectItem = {
+        id: 1,
+        index: 1,
+        object_type: "land_parcel",
+        confidence_score: 1.0,
+        pixel_points: nextPoints,
+        pixel_area: 0,
+        area_sqm: 0,
+        perimeter_m: 0,
+        geojson: { type: "Polygon", coordinates: [[]] },
+        validation_status: "ready",
+      };
+      setSelectedCandidate(created);
+      setUploadResult({
+        ...uploadResult,
+        detected_objects: [created],
+      });
+      return;
+    }
+
     const updated = { ...selectedCandidate, pixel_points: nextPoints };
     setSelectedCandidate(updated);
     setUploadResult({
@@ -166,14 +187,7 @@ export function App() {
         <div className="session-card">
           <div className="session-title">Status sesi</div>
           <ul>
-            <li>
-              Mode:{" "}
-              {health?.version === "browser"
-                ? "✅ Browser (Netlify)"
-                : health
-                  ? "✅ Server Lokal"
-                  : "Memeriksa..."}
-            </li>
+            <li>Status: {health ? "✅ Siap" : "Memuat..."}</li>
             <li>
               Gambar:{" "}
               {uploadResult
@@ -280,27 +294,20 @@ export function App() {
                     <div className="image-caption">
                       Hasil Deteksi Poligon Biru (Bisa Diedit)
                     </div>
-                    {selectedCandidate ? (
-                      <InteractivePolygonOverlay
-                        imageUrl={
-                          uploadResult.original_image_url.startsWith("blob:")
-                            ? uploadResult.original_image_url
-                            : `${API_BASE_URL}${uploadResult.original_image_url}`
-                        }
-                        imageWidth={uploadResult.image_width}
-                        imageHeight={uploadResult.image_height}
-                        points={selectedCandidate.pixel_points}
-                        onChangePoints={handleUpdateCandidatePoints}
-                        onSaveEdits={handleSaveEditedLines}
-                        saving={false}
-                        savedMessage={savedLineMsg}
-                      />
-                    ) : (
-                      <img
-                        src={`${API_BASE_URL}${uploadResult.overlay_image_url}`}
-                        alt="Overlay hasil deteksi poligon"
-                      />
-                    )}
+                    <InteractivePolygonOverlay
+                      imageUrl={
+                        uploadResult.original_image_url.startsWith("blob:")
+                          ? uploadResult.original_image_url
+                          : `${API_BASE_URL}${uploadResult.original_image_url}`
+                      }
+                      imageWidth={uploadResult.image_width}
+                      imageHeight={uploadResult.image_height}
+                      points={selectedCandidate?.pixel_points ?? []}
+                      onChangePoints={handleUpdateCandidatePoints}
+                      onSaveEdits={handleSaveEditedLines}
+                      saving={false}
+                      savedMessage={savedLineMsg}
+                    />
                   </div>
                 </div>
 
