@@ -48,24 +48,6 @@ export function ExportPreviewLayout() {
         role="img"
         aria-label="Preview Hasil Export CAD"
       >
-        <defs>
-          <pattern
-            id="cad-grid"
-            width="32"
-            height="32"
-            patternUnits="userSpaceOnUse"
-          >
-            <path
-              d="M 32 0 L 0 0 0 32"
-              fill="none"
-              stroke="#1e293b"
-              strokeWidth="1"
-            />
-          </pattern>
-        </defs>
-        <rect width={width} height={height} fill="#0b1120" />
-        <rect width={width} height={height} fill="url(#cad-grid)" />
-
         {data.polygons.map((poly, idx) => {
           const pts = poly.points.map(([x, y]) => projectPt(x, y));
           const pointsAttr = pts.map(([x, y]) => `${x},${y}`).join(" ");
