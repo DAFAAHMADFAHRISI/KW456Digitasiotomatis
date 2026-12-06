@@ -1,16 +1,24 @@
-"""Stateless CAD (DWG/DXF) and GeoJSON export service using ezdxf."""
+"""Stateless CAD (DXF/DWG) and GIS (GeoJSON/Shapefile/GeoPackage) export service."""
 
 import json
 import os
 import shutil
 import subprocess
+import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import ezdxf
+import geopandas as gpd
 from pyproj import Transformer
 from shapely.geometry import Polygon, mapping
+
+
+# Approximate coordinates of Sampang, Jawa Timur (lon, lat)
+SAMPANG_LON = 113.2394
+SAMPANG_LAT = -7.1872
 
 
 @dataclass
@@ -34,64 +42,164 @@ def _find_oda_converter() -> Optional[Path]:
     return Path(which) if which else None
 
 
-def export_polygon_to_cad(
-    geojson_geom: dict,
+def get_provisional_origin(target_projected_crs: str = "EPSG:23836") -> Tuple[float, float]:
+    """Return approximate Sampang easting/northing in the target projected CRS."""
+    transformer = Transformer.from_crs("EPSG:4326", target_projected_crs, always_xy=True)
+    x, y = transformer.transform(SAMPANG_LON, SAMPANG_LAT)
+    return float(x), float(y)
+
+
+def pixels_to_projected_polygon(
+    pixel_points: List[Tuple[int, int]],
+    meters_per_pixel: float = 0.25,
+    target_projected_crs: str = "EPSG:23835",
+    anchor_x: Optional[float] = None,
+    anchor_y: Optional[float] = None,
+) -> Polygon:
+    """Convert pixel polygon vertices into a Shapely Polygon in projected meters."""
+    if len(pixel_points) < 3:
+        raise ValueError("Minimal 3 titik poligon.")
+
+    if anchor_x is None or anchor_y is None:
+        origin_x, origin_y = get_provisional_origin(target_projected_crs)
+    else:
+        origin_x, origin_y = float(anchor_x), float(anchor_y)
+
+    ref_px, ref_py = pixel_points[0]
+    coords: List[Tuple[float, float]] = []
+    for px, py in pixel_points:
+        mx = origin_x + (float(px) - float(ref_px)) * meters_per_pixel
+        my = origin_y - (float(py) - float(ref_py)) * meters_per_pixel
+        coords.append((mx, my))
+
+    if coords[0] != coords[-1]:
+        coords.append(coords[0])
+    return Polygon(coords)
+
+
+def export_parcel_data(
+    pixel_points: List[Tuple[int, int]],
     export_format: str,
     output_dir: Path,
     filename_stem: str,
-    target_projected_crs: str = "EPSG:32748",
+    meters_per_pixel: float = 0.25,
+    target_projected_crs: str = "EPSG:23835",
+    anchor_x: Optional[float] = None,
+    anchor_y: Optional[float] = None,
+    attributes: Optional[Dict[str, str]] = None,
+    extra_output_dir: Optional[Path] = None,
 ) -> CadExportResult:
     """
-    Export a polygon GeoJSON geometry directly to DXF (or DWG via ODAFileConverter
-    when installed) with blue LWPOLYLINE outlines on layer PARCEL_BOUNDARY.
+    Export polygon to GeoJSON, Shapefile (.zip), GeoPackage (.gpkg), or DXF/DWG
+    in projected meter coordinates (e.g. EPSG:23835).
+    Non-empty attributes are written as columns in GIS formats and MTEXT in DXF.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    fmt = export_format.lower()
+    fmt = export_format.lower().strip()
+    poly = pixels_to_projected_polygon(
+        pixel_points=pixel_points,
+        meters_per_pixel=meters_per_pixel,
+        target_projected_crs=target_projected_crs,
+        anchor_x=anchor_x,
+        anchor_y=anchor_y,
+    )
+
+    clean_attrs: Dict[str, object] = {}
+    if attributes:
+        for k, v in attributes.items():
+            val = (v or "").strip()
+            if val:
+                clean_attrs[k] = val
+
+    def _mirror_to_extra(src_path: Path) -> None:
+        if extra_output_dir is not None:
+            extra_output_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(src_path), str(extra_output_dir / src_path.name))
 
     if fmt == "geojson":
         out_path = output_dir / f"{filename_stem}.geojson"
+        props = {
+            "id": "K1",
+            "crs": target_projected_crs,
+            "luas_m2": round(float(poly.area), 2),
+            **clean_attrs,
+        }
         fc = {
             "type": "FeatureCollection",
+            "name": filename_stem,
+            "crs": {
+                "type": "name",
+                "properties": {"name": target_projected_crs},
+            },
             "features": [
                 {
                     "type": "Feature",
-                    "geometry": geojson_geom,
-                    "properties": {"coordinate_system": "EPSG:4326"},
+                    "geometry": mapping(poly),
+                    "properties": props,
                 }
             ],
         }
         out_path.write_text(json.dumps(fc, indent=2), encoding="utf-8")
+        _mirror_to_extra(out_path)
         return CadExportResult(
             file_path=out_path, actual_format="geojson", filename=out_path.name
         )
 
-    doc = ezdxf.new("R2010")
-    msp = doc.modelspace()
-    doc.layers.add("PARCEL_BOUNDARY", color=5)  # 5 = Blue in AutoCAD ACI
+    if fmt in ("shapefile", "shp", "zip"):
+        zip_path = output_dir / f"{filename_stem}_shp.zip"
+        row = {"id": "K1", "luas_m2": round(float(poly.area), 2), **clean_attrs}
+        gdf = gpd.GeoDataFrame([row], geometry=[poly], crs=target_projected_crs)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shp_path = Path(tmpdir) / f"{filename_stem}.shp"
+            gdf.to_file(str(shp_path), driver="ESRI Shapefile", encoding="utf-8")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for item in Path(tmpdir).iterdir():
+                    if item.is_file():
+                        zf.write(item, arcname=item.name)
+        _mirror_to_extra(zip_path)
+        return CadExportResult(
+            file_path=zip_path, actual_format="shapefile", filename=zip_path.name
+        )
 
-    transformer = Transformer.from_crs("EPSG:4326", target_projected_crs, always_xy=True)
+    if fmt in ("geopackage", "gpkg"):
+        gpkg_path = output_dir / f"{filename_stem}.gpkg"
+        row = {"id": "K1", "luas_m2": round(float(poly.area), 2), **clean_attrs}
+        gdf = gpd.GeoDataFrame([row], geometry=[poly], crs=target_projected_crs)
+        gdf.to_file(str(gpkg_path), driver="GPKG", layer="bidang_tanah")
+        _mirror_to_extra(gpkg_path)
+        return CadExportResult(
+            file_path=gpkg_path, actual_format="geopackage", filename=gpkg_path.name
+        )
 
-    coords = geojson_geom.get("coordinates", [])
-    rings = (
-        [coords[0]]
-        if geojson_geom.get("type") == "Polygon" and coords
-        else [poly[0] for poly in coords if poly]
-    )
-    for ring in rings:
-        ext_pts = [transformer.transform(float(x), float(y)) for x, y in ring]
+    if fmt in ("dxf", "dwg"):
+        doc = ezdxf.new("R2010")
+        msp = doc.modelspace()
+        doc.layers.add("PARCEL_BOUNDARY", color=5)  # Blue
+        doc.layers.add("PARCEL_INFO", color=7)
+
+        ext_pts = list(poly.exterior.coords)
         msp.add_lwpolyline(
             ext_pts, close=True, dxfattribs={"layer": "PARCEL_BOUNDARY", "color": 5}
         )
 
-    dxf_path = output_dir / f"{filename_stem}.dxf"
-    doc.saveas(str(dxf_path))
+        if clean_attrs:
+            centroid = poly.centroid
+            lines = [f"{k}: {v}" for k, v in clean_attrs.items()]
+            mtext = msp.add_mtext(
+                "\\P".join(lines),
+                dxfattribs={"layer": "PARCEL_INFO", "char_height": max(0.6, (poly.area ** 0.5) * 0.04)},
+            )
+            mtext.set_location((centroid.x, centroid.y))
 
-    if fmt == "dxf":
-        return CadExportResult(
-            file_path=dxf_path, actual_format="dxf", filename=dxf_path.name
-        )
+        dxf_path = output_dir / f"{filename_stem}.dxf"
+        doc.saveas(str(dxf_path))
 
-    if fmt == "dwg":
+        if fmt == "dxf":
+            _mirror_to_extra(dxf_path)
+            return CadExportResult(
+                file_path=dxf_path, actual_format="dxf", filename=dxf_path.name
+            )
+
         oda_exe = _find_oda_converter()
         if oda_exe is not None:
             dwg_dir = output_dir / "dwg_out"
@@ -114,10 +222,12 @@ def export_polygon_to_cad(
             if dwg_path.is_file():
                 final_dwg = output_dir / f"{filename_stem}.dwg"
                 shutil.move(str(dwg_path), str(final_dwg))
+                _mirror_to_extra(final_dwg)
                 return CadExportResult(
                     file_path=final_dwg, actual_format="dwg", filename=final_dwg.name
                 )
 
+        _mirror_to_extra(dxf_path)
         return CadExportResult(
             file_path=dxf_path,
             actual_format="dxf",
@@ -126,6 +236,63 @@ def export_polygon_to_cad(
         )
 
     raise ValueError(f"Unsupported export format: {export_format}")
+
+
+def export_polygon_to_cad(
+    geojson_geom: dict,
+    export_format: str,
+    output_dir: Path,
+    filename_stem: str,
+    target_projected_crs: str = "EPSG:32748",
+) -> CadExportResult:
+    """Backward-compatible wrapper for CAD export from GeoJSON geometry."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fmt = export_format.lower()
+
+    if fmt == "geojson":
+        out_path = output_dir / f"{filename_stem}.geojson"
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": geojson_geom,
+                    "properties": {"coordinate_system": "EPSG:4326"},
+                }
+            ],
+        }
+        out_path.write_text(json.dumps(fc, indent=2), encoding="utf-8")
+        return CadExportResult(
+            file_path=out_path, actual_format="geojson", filename=out_path.name
+        )
+
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    doc.layers.add("PARCEL_BOUNDARY", color=5)
+
+    transformer = Transformer.from_crs("EPSG:4326", target_projected_crs, always_xy=True)
+
+    coords = geojson_geom.get("coordinates", [])
+    rings = (
+        [coords[0]]
+        if geojson_geom.get("type") == "Polygon" and coords
+        else [poly[0] for poly in coords if poly]
+    )
+    for ring in rings:
+        ext_pts = [transformer.transform(float(x), float(y)) for x, y in ring]
+        msp.add_lwpolyline(
+            ext_pts, close=True, dxfattribs={"layer": "PARCEL_BOUNDARY", "color": 5}
+        )
+
+    dxf_path = output_dir / f"{filename_stem}.dxf"
+    doc.saveas(str(dxf_path))
+
+    return CadExportResult(
+        file_path=dxf_path,
+        actual_format="dxf",
+        filename=dxf_path.name,
+        note=None,
+    )
 
 
 def compute_metric_stats(
@@ -143,8 +310,8 @@ def compute_metric_stats(
 def geojson_from_pixels(
     pixel_points: List[Tuple[int, int]],
     meters_per_pixel: float = 0.25,
-    origin_lon: float = 106.8260,
-    origin_lat: float = -6.1750,
+    origin_lon: float = SAMPANG_LON,
+    origin_lat: float = SAMPANG_LAT,
 ) -> dict:
     """Convert pixel vertices into a valid closed WGS84 GeoJSON Polygon."""
     import numpy as np
