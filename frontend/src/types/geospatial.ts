@@ -1,37 +1,14 @@
-export type ProjectStatus = "draft" | "processing" | "completed" | "archived";
-export type ProcessingStatus =
-  | "queued"
-  | "processing"
-  | "completed"
-  | "failed"
-  | "cancelled";
-export type LogLevel = "info" | "warning" | "error";
-
 export type WorkflowStep =
   | "digitasi"
-  | "pilih"
-  | "editor"
   | "kalibrasi"
   | "export"
   | "hasil";
 
+export type ExportFormat = "geojson" | "shapefile" | "geopackage" | "dxf";
+
 export interface HealthResponse {
   status: string;
-  database: string;
-  version: string;
-}
-
-export interface Project {
-  id: number;
-  user_id: number;
-  project_code: string;
-  project_name: string;
-  description: string | null;
-  map_type: string;
-  coordinate_system: string | null;
-  status: ProjectStatus;
-  created_at: string;
-  updated_at: string;
+  mode?: string;
 }
 
 export interface GeoJSONGeometry {
@@ -53,9 +30,9 @@ export interface DetectedObjectItem {
 }
 
 export interface UploadDigitizeResponse {
-  file_id: number;
-  job_id: number;
-  job_code: string;
+  file_id?: number;
+  job_id?: number;
+  job_code?: string;
   original_filename: string;
   total_pages: number;
   selected_page: number;
@@ -67,33 +44,22 @@ export interface UploadDigitizeResponse {
   detected_objects: DetectedObjectItem[];
 }
 
-export interface PromoteFeatureResponse {
-  feature_id: number;
-  feature_code: string;
-  feature_name: string | null;
-  area_sqm: number | null;
-  perimeter_m: number | null;
-  coordinate_system: string;
+export interface ParcelAttributes {
+  nama_pemilik: string;
+  no_hak: string;
+  nib: string;
+  desa: string;
+  kecamatan: string;
+  keterangan: string;
 }
 
 export interface ExportResponse {
-  export_id: number;
   requested_format: string;
   actual_format: string;
   filename: string;
   download_url: string;
+  output_path?: string;
   note?: string | null;
-}
-
-export interface ExportHistoryItem {
-  id: number;
-  project_id: number;
-  user_id: number;
-  export_format: string;
-  filename: string;
-  download_url: string;
-  export_status: string;
-  created_at: string | null;
 }
 
 export interface ExportPreviewPolygon {
@@ -116,24 +82,12 @@ export interface ExportPreviewResponse {
   polygons: ExportPreviewPolygon[];
 }
 
-export interface FeatureProperties {
-  feature_code: string;
-  feature_name: string | null;
-  feature_type: string;
-  area_sqm: number | null;
-  perimeter_m: number | null;
-  coordinate_system: string;
-  validation_status: string;
-}
-
-export interface GeoJSONFeature {
-  type: "Feature";
-  id: number;
-  geometry: GeoJSONGeometry;
-  properties: FeatureProperties;
-}
-
 export interface GeoJSONFeatureCollection {
   type: "FeatureCollection";
-  features: GeoJSONFeature[];
+  features: {
+    type: "Feature";
+    id?: number;
+    geometry: GeoJSONGeometry;
+    properties: Record<string, unknown>;
+  }[];
 }

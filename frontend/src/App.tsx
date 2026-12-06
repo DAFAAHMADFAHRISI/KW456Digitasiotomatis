@@ -1,52 +1,116 @@
-import { useEffect, useState, type ChangeEvent } from "react";
-import { API_BASE_URL, apiClient } from "./api/client";
+import { useMemo, useState, type ChangeEvent } from "react";
+import { apiClient } from "./api/client";
 import { ExportPreviewLayout } from "./components/ExportPreviewLayout";
-import { InteractivePolygonOverlay } from "./components/InteractivePolygonOverlay";
-import { MapViewer } from "./components/MapViewer";
+import {
+  InteractivePolygonOverlay,
+  computePixelArea,
+} from "./components/InteractivePolygonOverlay";
 import type {
   DetectedObjectItem,
-  GeoJSONFeatureCollection,
-  HealthResponse,
+  ExportFormat,
+  ExportResponse,
+  ParcelAttributes,
   UploadDigitizeResponse,
   WorkflowStep,
 } from "./types/geospatial";
 
 const STEPS: { id: WorkflowStep; label: string }[] = [
   { id: "digitasi", label: "Digitasi Otomatis" },
-  { id: "pilih", label: "Pilih Polygon" },
-  { id: "editor", label: "Polygon Editor" },
   { id: "kalibrasi", label: "Kalibrasi & CRS" },
   { id: "export", label: "Export Data" },
   { id: "hasil", label: "Hasil Export" },
 ];
 
+const CRS_OPTIONS = [
+  {
+    code: "EPSG:23836",
+    label: "EPSG:23836 — TM-3 zona 49.2 (DGN95) — Jawa Timur / Sampang (bawaan BPN)",
+  },
+  {
+    code: "EPSG:32749",
+    label: "EPSG:32749 — WGS 84 / UTM zona 49S (Jawa Timur / Sampang)",
+  },
+  {
+    code: "EPSG:23835",
+    label: "EPSG:23835 — TM-3 zona 49.1 (DGN95)",
+  },
+  {
+    code: "EPSG:23834",
+    label: "EPSG:23834 — TM-3 zona 48.2 (DGN95)",
+  },
+  {
+    code: "EPSG:32748",
+    label: "EPSG:32748 — WGS 84 / UTM zona 48S",
+  },
+  {
+    code: "EPSG:32750",
+    label: "EPSG:32750 — WGS 84 / UTM zona 50S",
+  },
+];
+
 export function App() {
   const [step, setStep] = useState<WorkflowStep>("digitasi");
-  const [health, setHealth] = useState<HealthResponse | null>(null);
 
-  const [metersPerPixel, setMetersPerPixel] = useState<number>(0.25);
-  const [projectedCrs, setProjectedCrs] = useState<string>("EPSG:32748");
-
+  // Upload & candidates
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadResult, setUploadResult] =
-    useState<UploadDigitizeResponse | null>(null);
+  const [uploadResult, setUploadResult] = useState<UploadDigitizeResponse | null>(null);
+  const [candidates, setCandidates] = useState<DetectedObjectItem[]>([]);
+  const [initialPointsMap, setInitialPointsMap] = useState<Record<number, [number, number][]>>({});
+  const [activeId, setActiveId] = useState<number | null>(null);
+  const [approved, setApproved] = useState(false);
 
-  const [selectedCandidate, setSelectedCandidate] =
-    useState<DetectedObjectItem | null>(null);
-  const [savedLineMsg, setSavedLineMsg] = useState<string | null>(null);
+  // Calibration & CRS
+  const [officialAreaM2, setOfficialAreaM2] = useState<number>(500);
+  const [projectedCrs, setProjectedCrs] = useState<string>("EPSG:23836");
+  const [locationMode, setLocationMode] = useState<"provisional" | "anchor">("provisional");
+  const [anchorX, setAnchorX] = useState<string>("238000");
+  const [anchorY, setAnchorY] = useState<string>("9228000");
+  const [calibrated, setCalibrated] = useState(false);
+  const [calibratedScale, setCalibratedScale] = useState<number>(0.25);
 
-  const [featureCode, setFeatureCode] = useState<string>("PARCEL-001");
-  const [featureName, setFeatureName] = useState<string>("Bidang Tanah");
+  // Parcel attributes
+  const [attrsExpanded, setAttrsExpanded] = useState(true);
+  const [attributes, setAttributes] = useState<ParcelAttributes>({
+    nama_pemilik: "",
+    no_hak: "",
+    nib: "",
+    desa: "",
+    kecamatan: "",
+    keterangan: "",
+  });
 
-  const [customFilename, setCustomFilename] = useState<string>(
-    "hasil_digitasi_bidang"
+  // Export state
+  const [customFilename, setCustomFilename] = useState<string>("hasil_digitasi_bidang");
+  const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [lastExport, setLastExport] = useState<ExportResponse | null>(null);
+
+  const activeCandidate = useMemo(
+    () => candidates.find((c) => c.id === activeId) ?? candidates[0] ?? null,
+    [candidates, activeId]
   );
-  const [exporting, setExporting] = useState(false);
 
-  useEffect(() => {
-    apiClient.getHealth().then(setHealth).catch(() => setHealth(null));
-  }, []);
+  const activeIndexLabel = useMemo(() => {
+    if (!activeCandidate) return "K1";
+    const idx = candidates.findIndex((c) => c.id === activeCandidate.id);
+    return `K${idx >= 0 ? idx + 1 : 1}`;
+  }, [candidates, activeCandidate]);
+
+  const activePixelArea = useMemo(
+    () => (activeCandidate ? computePixelArea(activeCandidate.pixel_points) : 0),
+    [activeCandidate]
+  );
+
+  const computedScaleMPerPx = useMemo(() => {
+    if (activePixelArea <= 0 || officialAreaM2 <= 0) return calibratedScale;
+    return Math.sqrt(officialAreaM2 / activePixelArea);
+  }, [activePixelArea, officialAreaM2, calibratedScale]);
+
+  const activeAreaM2 = useMemo(() => {
+    const scale = calibrated ? calibratedScale : computedScaleMPerPx;
+    return Math.round(activePixelArea * scale * scale * 100) / 100;
+  }, [activePixelArea, calibrated, calibratedScale, computedScaleMPerPx]);
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -54,404 +118,642 @@ export function App() {
 
     setUploading(true);
     setUploadError(null);
-    setSavedLineMsg(null);
+    setLastExport(null);
+    setCalibrated(false);
+    setApproved(false);
     try {
-      const res = await apiClient.uploadAndDetect(file, metersPerPixel);
+      const res = await apiClient.uploadAndDetect(file, 0.25);
       setUploadResult(res);
-      if (res.detected_objects.length > 0) {
-        setSelectedCandidate(res.detected_objects[0]);
-      } else {
-        setSelectedCandidate(null);
+      setCandidates(res.detected_objects);
+      const initMap: Record<number, [number, number][]> = {};
+      for (const obj of res.detected_objects) {
+        initMap[obj.id] = obj.pixel_points.map(([x, y]) => [x, y]);
       }
+      setInitialPointsMap(initMap);
+      if (res.detected_objects.length > 0) {
+        setActiveId(res.detected_objects[0].id);
+      } else {
+        setActiveId(null);
+      }
+      const stemBase = res.original_filename
+        ? res.original_filename.replace(/\.[^.]+$/, "")
+        : "hasil_digitasi_bidang";
+      setCustomFilename(`${stemBase}_K1`);
     } catch (err) {
-      setUploadError(
-        err instanceof Error ? err.message : "Gagal memproses gambar."
-      );
+      setUploadError(err instanceof Error ? err.message : "Gagal memproses gambar.");
     } finally {
       setUploading(false);
     }
   }
 
-  function handleUpdateCandidatePoints(nextPoints: [number, number][]) {
-    if (!uploadResult) return;
-    setSavedLineMsg(null);
-    if (!selectedCandidate) {
-      const created: DetectedObjectItem = {
-        id: 1,
-        index: 1,
-        object_type: "land_parcel",
-        confidence_score: 1.0,
-        pixel_points: nextPoints,
-        pixel_area: 0,
-        area_sqm: 0,
-        perimeter_m: 0,
-        geojson: { type: "Polygon", coordinates: [[]] },
-        validation_status: "ready",
-      };
-      setSelectedCandidate(created);
-      setUploadResult({
-        ...uploadResult,
-        detected_objects: [created],
-      });
-      return;
-    }
-
-    const updated = { ...selectedCandidate, pixel_points: nextPoints };
-    setSelectedCandidate(updated);
-    setUploadResult({
-      ...uploadResult,
-      detected_objects: uploadResult.detected_objects.map((item) =>
-        item.id === updated.id ? updated : item
-      ),
-    });
+  function handleUpdateActivePoints(nextPoints: [number, number][]) {
+    if (!activeCandidate) return;
+    setCandidates((prev) =>
+      prev.map((item) =>
+        item.id === activeCandidate.id ? { ...item, pixel_points: nextPoints } : item
+      )
+    );
   }
 
-  function handleSaveEditedLines() {
-    if (!selectedCandidate) return;
-    setSavedLineMsg("Garis tersimpan");
+  function handleDeleteActivePolygon() {
+    if (!activeCandidate) return;
+    const remaining = candidates.filter((c) => c.id !== activeCandidate.id);
+    setCandidates(remaining);
+    setActiveId(remaining.length > 0 ? remaining[0].id : null);
   }
 
-  async function handleExport() {
-    if (!selectedCandidate) return;
-    setExporting(true);
+  function handleApplyCalibration() {
+    setCalibratedScale(computedScaleMPerPx);
+    setCalibrated(true);
+    setApproved(true);
+  }
+
+  async function handleExport(format: ExportFormat) {
+    if (!activeCandidate) return;
+    setExportingFormat(format);
+    setExportError(null);
     try {
-      const res = await apiClient.exportCad({
-        pixel_points: selectedCandidate.pixel_points,
-        meters_per_pixel: metersPerPixel,
-        projected_crs: projectedCrs,
-        custom_filename: customFilename,
-        export_format: "dwg",
-      });
+      const scaleToUse = calibrated ? calibratedScale : computedScaleMPerPx;
+      const stemBase = uploadResult?.original_filename
+        ? uploadResult.original_filename.replace(/\.[^.]+$/, "")
+        : "bidang_tanah";
+      const customStem = customFilename.trim() || `${stemBase}_${activeIndexLabel}`;
 
-      const href = res.download_url.startsWith("blob:")
-        ? res.download_url
-        : `${API_BASE_URL}${res.download_url}`;
+      const res = await apiClient.exportData({
+        pixel_points: activeCandidate.pixel_points,
+        meters_per_pixel: scaleToUse,
+        projected_crs: projectedCrs,
+        custom_filename: customStem,
+        export_format: format,
+        anchor_x: locationMode === "anchor" ? Number(anchorX) || null : null,
+        anchor_y: locationMode === "anchor" ? Number(anchorY) || null : null,
+        attributes,
+      });
+      setLastExport(res);
+      setApproved(true);
+
       const link = document.createElement("a");
-      link.href = href;
+      link.href = res.download_url;
       link.download = res.filename;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : "Gagal mengekspor data.");
     } finally {
-      setExporting(false);
+      setExportingFormat(null);
     }
   }
 
-  const previewGeoJSON: GeoJSONFeatureCollection | null = selectedCandidate
-    ? {
-        type: "FeatureCollection",
-        features: [
-          {
-            type: "Feature",
-            id: selectedCandidate.id,
-            geometry: selectedCandidate.geojson,
-            properties: {
-              feature_code: featureCode,
-              feature_name: featureName,
-              feature_type: selectedCandidate.object_type,
-              area_sqm: selectedCandidate.area_sqm,
-              perimeter_m: selectedCandidate.perimeter_m,
-              coordinate_system: "EPSG:4326",
-              validation_status: "ready",
-            },
-          },
-        ],
-      }
-    : null;
+  const epsgNumber = projectedCrs.replace("EPSG:", "");
+  const calibrationStatusText = calibrated
+    ? `${projectedCrs} (${locationMode === "provisional" ? "sementara" : "titik acuan"})`
+    : "— (piksel)";
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand-box">
-          <div className="brand-icon">B3</div>
+          <div className="brand-icon" aria-hidden="true">
+            KS
+          </div>
           <div>
-            <div className="brand-title">batch3SPG</div>
+            <div className="brand-title">Kantah Sampang</div>
             <div className="brand-sub">Digitasi bidang tanah</div>
           </div>
         </div>
 
+        <hr className="sidebar-divider" />
+
         <nav className="step-nav">
-          {STEPS.map((item) => (
+          {STEPS.map((s) => (
             <button
-              key={item.id}
+              key={s.id}
               type="button"
-              className={`step-btn ${step === item.id ? "active" : ""}`}
-              onClick={() => setStep(item.id)}
+              className={`step-btn ${step === s.id ? "active" : ""}`}
+              onClick={() => setStep(s.id)}
             >
               <span className="radio-dot" />
-              <span>{item.label}</span>
+              <span>{s.label}</span>
             </button>
           ))}
         </nav>
 
+        <hr className="sidebar-divider" />
+
         <div className="session-card">
           <div className="session-title">Status sesi</div>
-          <ul>
-            <li>Status: {health ? "✅ Siap" : "Memuat..."}</li>
+          <ul className="session-list">
             <li>
               Gambar:{" "}
-              {uploadResult
-                ? `✅ ${uploadResult.original_filename}`
-                : "—"}
+              {uploadResult ? (
+                <span>✅ {uploadResult.original_filename}</span>
+              ) : (
+                <span>—</span>
+              )}
             </li>
+            <li>Kandidat: {candidates.length}</li>
             <li>
-              Kandidat:{" "}
-              {uploadResult
-                ? `${uploadResult.detected_objects.length} poligon`
-                : "—"}
+              Polygon final: {activeCandidate ? 1 : 0}
+              {approved ? " (disetujui)" : ""}
             </li>
-            <li>
-              Sudut aktif:{" "}
-              {selectedCandidate
-                ? `${selectedCandidate.pixel_points.length} titik`
-                : "—"}
-            </li>
-            <li>
-              Kalibrasi: {metersPerPixel} m/piksel ({projectedCrs})
-            </li>
+            <li>Kalibrasi: {calibrationStatusText}</li>
           </ul>
         </div>
       </aside>
 
-      <main className="workspace">
+      <main className="main-content">
+        {/* STEP 1: DIGITASI OTOMATIS */}
         {step === "digitasi" && (
-          <section className="content-card">
-            <h2>1. Digitasi Otomatis</h2>
-            <div className="upload-bar">
-              <label className="file-picker">
-                <span>
-                  {uploading ? "Memproses..." : "Upload Gambar Peta"}
-                </span>
-                <input
-                  type="file"
-                  accept=".png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp"
-                  onChange={handleFileChange}
-                  disabled={uploading}
-                />
-              </label>
+          <div className="page-container">
+            <h1 className="page-title">Digitasi Otomatis</h1>
+            <p className="page-subtitle">
+              Unggah gambar peta bidang tanah untuk mendeteksi garis batas dan kandidat polygon secara otomatis.
+            </p>
 
-              {selectedCandidate && (
-                <>
-                  <label className="inline-input">
-                    Nama File:
-                    <input
-                      type="text"
-                      placeholder="nama_file_export"
-                      value={customFilename}
-                      onChange={(e) => setCustomFilename(e.target.value)}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    onClick={handleExport}
-                    disabled={exporting}
-                  >
-                    {exporting ? "Mengekspor..." : "Export .DWG"}
-                  </button>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    onClick={() => setStep("hasil")}
-                  >
-                    Lihat Hasil
-                  </button>
-                </>
+            <div className="card">
+              <div className="upload-zone">
+                <label className="upload-label">
+                  <input
+                    type="file"
+                    accept=".png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp"
+                    onChange={handleFileChange}
+                    disabled={uploading}
+                    className="hidden-input"
+                  />
+                  <span className="primary-btn">
+                    {uploading ? "Memproses gambar..." : "Pilih Gambar Peta"}
+                  </span>
+                </label>
+                <span className="upload-hint">
+                  Format didukung: PNG, JPG, JPEG, TIF, BMP, WEBP
+                </span>
+              </div>
+
+              {uploadError && <div className="error-banner">{uploadError}</div>}
+
+              {uploadResult && (
+                <div className="upload-result-box">
+                  <div className="success-banner">
+                    Berhasil mendeteksi <strong>{candidates.length}</strong> kandidat polygon dari{" "}
+                    <strong>{uploadResult.original_filename}</strong> ({uploadResult.image_width} ×{" "}
+                    {uploadResult.image_height} px). Silakan tinjau atau rapikan garis langsung pada <strong>Polygon Editor</strong> di bawah.
+                  </div>
+                </div>
               )}
             </div>
 
-            {uploadError && <div className="alert-err">{uploadError}</div>}
-
-            {uploadResult && (
-              <>
-                <div className="meta-strip">
-                  <span>
-                    File: <b>{uploadResult.original_filename}</b>
-                  </span>
-                  <span>
-                    Resolusi: {uploadResult.image_width} ×{" "}
-                    {uploadResult.image_height} px
-                  </span>
-                  <span>
-                    Terdeteksi: <b>{uploadResult.detected_objects.length}</b>{" "}
-                    poligon
-                  </span>
-                </div>
-
-                <div className="compare-grid">
-                  <div className="image-panel">
-                    <div className="image-caption">Gambar Asli</div>
-                    <img
-                      src={
-                        uploadResult.original_image_url.startsWith("blob:")
-                          ? uploadResult.original_image_url
-                          : `${API_BASE_URL}${uploadResult.original_image_url}`
-                      }
-                      alt="Gambar peta asli"
-                    />
-                  </div>
-                  <div className="image-panel">
-                    <div className="image-caption">
-                      Hasil Deteksi Poligon Biru (Bisa Diedit)
-                    </div>
-                    <InteractivePolygonOverlay
-                      imageUrl={
-                        uploadResult.original_image_url.startsWith("blob:")
-                          ? uploadResult.original_image_url
-                          : `${API_BASE_URL}${uploadResult.original_image_url}`
-                      }
-                      imageWidth={uploadResult.image_width}
-                      imageHeight={uploadResult.image_height}
-                      points={selectedCandidate?.pixel_points ?? []}
-                      onChangePoints={handleUpdateCandidatePoints}
-                      onSaveEdits={handleSaveEditedLines}
-                      saving={false}
-                      savedMessage={savedLineMsg}
-                    />
-                  </div>
-                </div>
-
-                <div className="inline-export-preview">
-                  <h3>Lihat Hasil Export (.DWG / .DXF)</h3>
-                  <ExportPreviewLayout />
-                </div>
-              </>
-            )}
-          </section>
-        )}
-
-        {step === "pilih" && (
-          <section className="content-card">
-            <h2>2. Pilih Polygon Kandidat</h2>
-            {!uploadResult || uploadResult.detected_objects.length === 0 ? (
-              <p className="muted">
-                Belum ada kandidat. Silakan upload PDF/Gambar pada langkah
-                Digitasi Otomatis.
-              </p>
-            ) : (
-              <div className="candidate-list">
-                {uploadResult.detected_objects.map((cand) => (
-                  <div
-                    key={cand.id}
-                    className={`candidate-item ${
-                      selectedCandidate?.id === cand.id ? "selected" : ""
-                    }`}
-                    onClick={() => setSelectedCandidate(cand)}
-                  >
-                    <div>
-                      <strong>Kandidat #{cand.index}</strong> ({cand.object_type}
-                      )
-                    </div>
-                    <div>
-                      Confidence: {(cand.confidence_score * 100).toFixed(1)}% ·
-                      Luas: {cand.area_sqm.toLocaleString("id-ID")} m² · Vertex:{" "}
-                      {cand.pixel_points.length}
-                    </div>
-                  </div>
-                ))}
+            {uploadResult && activeCandidate && (
+              <div className="card" style={{ marginTop: 18 }}>
+                <InteractivePolygonOverlay
+                  imageUrl={uploadResult.original_image_url}
+                  overlayImageUrl={uploadResult.overlay_image_url}
+                  imageWidth={uploadResult.image_width}
+                  imageHeight={uploadResult.image_height}
+                  candidates={candidates}
+                  activeId={activeCandidate.id}
+                  onSelectActiveId={(id) => setActiveId(id)}
+                  points={activeCandidate.pixel_points}
+                  initialPoints={
+                    initialPointsMap[activeCandidate.id] ?? activeCandidate.pixel_points
+                  }
+                  onChangePoints={handleUpdateActivePoints}
+                  onDeletePolygon={handleDeleteActivePolygon}
+                  onNextStep={() => setStep("kalibrasi")}
+                />
               </div>
             )}
-          </section>
+          </div>
         )}
 
-        {step === "editor" && (
-          <section className="content-card">
-            <h2>3. Polygon Editor</h2>
-            {!selectedCandidate ? (
-              <p className="muted">Pilih kandidat poligon terlebih dahulu.</p>
-            ) : (
-              <div className="form-grid">
-                <label>
-                  Kode Fitur
-                  <input
-                    value={featureCode}
-                    onChange={(e) => setFeatureCode(e.target.value)}
-                  />
-                </label>
-                <label>
-                  Nama Bidang Tanah
-                  <input
-                    value={featureName}
-                    onChange={(e) => setFeatureName(e.target.value)}
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="primary-btn"
-                  onClick={() => setStep("kalibrasi")}
-                >
-                  Lanjut ke Kalibrasi &amp; CRS &rarr;
-                </button>
-              </div>
-            )}
-          </section>
-        )}
-
+        {/* STEP 4: KALIBRASI & CRS */}
         {step === "kalibrasi" && (
-          <section className="content-card map-card">
-            <h2>4. Kalibrasi &amp; CRS ({projectedCrs})</h2>
-            <div className="upload-bar">
-              <label className="inline-input">
-                Skala (meter / piksel)
-                <input
-                  type="number"
-                  step="0.01"
-                  value={metersPerPixel}
-                  onChange={(e) => setMetersPerPixel(Number(e.target.value))}
-                />
-              </label>
-              <label className="inline-input">
-                CRS Proyeksi
-                <select
-                  value={projectedCrs}
-                  onChange={(e) => setProjectedCrs(e.target.value)}
-                >
-                  <option value="EPSG:32748">EPSG:32748 (UTM Zone 48S)</option>
-                  <option value="EPSG:32749">EPSG:32749 (UTM Zone 49S)</option>
-                  <option value="EPSG:32750">EPSG:32750 (UTM Zone 50S)</option>
-                </select>
-              </label>
-            </div>
-            <div className="map-wrapper">
-              <MapViewer geojson={previewGeoJSON} />
-            </div>
-          </section>
+          <div className="page-container">
+            <h1 className="page-title">Kalibrasi &amp; CRS</h1>
+
+            {!activeCandidate ? (
+              <div className="card">
+                <p className="muted-text">
+                  Belum ada polygon aktif untuk dikalibrasi.
+                </p>
+              </div>
+            ) : (
+              <div className="stack-cards">
+                <section className="card">
+                  <h2 className="section-heading">1. Skala</h2>
+                  <label className="field-label">Luas resmi di dokumen (m²)</label>
+                  <div className="stepper-input-row">
+                    <input
+                      type="number"
+                      step="1"
+                      min="1"
+                      className="form-input stepper-input"
+                      value={officialAreaM2}
+                      onChange={(e) => setOfficialAreaM2(Math.max(0.01, Number(e.target.value)))}
+                    />
+                    <button
+                      type="button"
+                      className="stepper-btn"
+                      onClick={() => setOfficialAreaM2((v) => Math.max(1, v - 10))}
+                      aria-label="Kurangi luas"
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      className="stepper-btn"
+                      onClick={() => setOfficialAreaM2((v) => v + 10)}
+                      aria-label="Tambah luas"
+                    >
+                      +
+                    </button>
+                  </div>
+                  <div className="scale-readout">
+                    Skala hasil hitung: <strong>{computedScaleMPerPx.toFixed(5)} m/px</strong>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <h2 className="section-heading">2. Lokasi (opsional)</h2>
+
+                  <div className="field-block">
+                    <label className="field-label">Zona koordinat</label>
+                    <select
+                      className="form-select"
+                      value={projectedCrs}
+                      onChange={(e) => setProjectedCrs(e.target.value)}
+                    >
+                      {CRS_OPTIONS.map((opt) => (
+                        <option key={opt.code} value={opt.code}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="field-block">
+                    <label className="field-label">Lokasi</label>
+                    <div className="radio-inline-group">
+                      <label className="radio-option">
+                        <input
+                          type="radio"
+                          name="locationMode"
+                          checked={locationMode === "provisional"}
+                          onChange={() => setLocationMode("provisional")}
+                        />
+                        <span>Perkiraan sekitar Sampang (sementara)</span>
+                      </label>
+                      <label className="radio-option">
+                        <input
+                          type="radio"
+                          name="locationMode"
+                          checked={locationMode === "anchor"}
+                          onChange={() => setLocationMode("anchor")}
+                        />
+                        <span>Isi koordinat titik acuan</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {locationMode === "anchor" && (
+                    <div className="grid-2-col" style={{ marginTop: 12 }}>
+                      <div>
+                        <label className="field-label">X / Easting (meter)</label>
+                        <input
+                          type="number"
+                          className="form-input"
+                          value={anchorX}
+                          onChange={(e) => setAnchorX(e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label">Y / Northing (meter)</label>
+                        <input
+                          type="number"
+                          className="form-input"
+                          value={anchorY}
+                          onChange={(e) => setAnchorY(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <p className="caption-text">
+                    Polygon ditempatkan di sekitar Sampang, Jawa Timur agar langsung berskala meter. Posisi ini hanya perkiraan, bukan lokasi bidang yang sebenarnya.
+                  </p>
+                </section>
+
+                <div>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={handleApplyCalibration}
+                  >
+                    Terapkan kalibrasi
+                  </button>
+                </div>
+
+                <section className="card">
+                  <h2 className="section-heading">Hasil</h2>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>ID</th>
+                          <th className="text-right">Luas (m²)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td>{activeIndexLabel}</td>
+                          <td className="text-right">
+                            {Math.round(activeAreaM2).toLocaleString("en-US")}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <div>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={() => {
+                      if (!calibrated) handleApplyCalibration();
+                      setStep("export");
+                    }}
+                  >
+                    Lanjut ke Export →
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
+        {/* STEP 5: EXPORT DATA */}
         {step === "export" && (
-          <section className="content-card">
-            <h2>5. Export Data (Format Tetap .DWG)</h2>
-            <div className="form-grid">
-              <label>
-                Nama File (Rename sebelum Export)
-                <input
-                  type="text"
-                  placeholder="contoh: peta_persil_gambir"
-                  value={customFilename}
-                  onChange={(e) => setCustomFilename(e.target.value)}
-                />
-              </label>
-              <label>
-                Format Export
-                <input type="text" value="AutoCAD (.dwg)" readOnly disabled />
-              </label>
-              <button
-                type="button"
-                className="primary-btn"
-                onClick={handleExport}
-                disabled={exporting || !selectedCandidate}
-              >
-                {exporting ? "Mengekspor..." : "Export .DWG"}
-              </button>
-            </div>
-          </section>
+          <div className="page-container">
+            {!activeCandidate ? (
+              <div className="card">
+                <h1 className="page-title">Export Data</h1>
+                <p className="muted-text">
+                  Belum ada polygon final. Silakan digitasi dan kalibrasi polygon terlebih dahulu.
+                </p>
+              </div>
+            ) : (
+              <div className="stack-cards">
+                <section className="card">
+                  <div className="table-wrap">
+                    <table className="data-table compact">
+                      <thead>
+                        <tr>
+                          <th>ID</th>
+                          <th>Vertex</th>
+                          <th>Luas (m²)</th>
+                          <th>Sumber</th>
+                          <th>Skala</th>
+                          <th>EPSG</th>
+                          <th>Status</th>
+                          <th>Nama pemilik</th>
+                          <th>No. Hak</th>
+                          <th>NIB</th>
+                          <th>Desa/Kelurahan</th>
+                          <th>Kecamatan</th>
+                          <th>Keterangan</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td>{activeIndexLabel}</td>
+                          <td>{activeCandidate.pixel_points.length}</td>
+                          <td>{Math.round(activeAreaM2)}</td>
+                          <td>{uploadResult?.original_filename ?? "—"}</td>
+                          <td>{(calibrated ? calibratedScale : computedScaleMPerPx).toFixed(4)}</td>
+                          <td>{epsgNumber}</td>
+                          <td>{locationMode === "provisional" ? "PROVISIONAL" : "ANCHOR"}</td>
+                          <td>{attributes.nama_pemilik || "—"}</td>
+                          <td>{attributes.no_hak || "—"}</td>
+                          <td>{attributes.nib || "—"}</td>
+                          <td>{attributes.desa || "—"}</td>
+                          <td>{attributes.kecamatan || "—"}</td>
+                          <td>{attributes.keterangan || "—"}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                  <p className="caption-text">
+                    CRS: <strong>{projectedCrs}</strong>. Luas dalam m² (bidang proyeksi/grid).
+                  </p>
+                </section>
+
+                <section className="card">
+                  <button
+                    type="button"
+                    className="expander-header"
+                    onClick={() => setAttrsExpanded((v) => !v)}
+                  >
+                    <span>{attrsExpanded ? "▾" : "▸"}</span>
+                    <span>Keterangan bidang (opsional, boleh dikosongkan)</span>
+                  </button>
+
+                  {attrsExpanded && (
+                    <div className="expander-body">
+                      <p className="caption-text" style={{ marginTop: 0, marginBottom: 14 }}>
+                        Yang diisi akan ditulis sebagai teks di DXF dan sebagai kolom di GeoJSON/Shapefile/GeoPackage. Yang kosong dilewati.
+                      </p>
+                      <div className="grid-2-col">
+                        <div>
+                          <label className="field-label">Nama pemilik</label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            value={attributes.nama_pemilik}
+                            onChange={(e) =>
+                              setAttributes((a) => ({ ...a, nama_pemilik: e.target.value }))
+                            }
+                            placeholder="Contoh: maman"
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">No. Hak</label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            value={attributes.no_hak}
+                            onChange={(e) =>
+                              setAttributes((a) => ({ ...a, no_hak: e.target.value }))
+                            }
+                            placeholder="Contoh: 651651"
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">NIB</label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            value={attributes.nib}
+                            onChange={(e) =>
+                              setAttributes((a) => ({ ...a, nib: e.target.value }))
+                            }
+                            placeholder="Contoh: 561651651651"
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">Desa/Kelurahan</label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            value={attributes.desa}
+                            onChange={(e) =>
+                              setAttributes((a) => ({ ...a, desa: e.target.value }))
+                            }
+                            placeholder="Contoh: mf"
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">Kecamatan</label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            value={attributes.kecamatan}
+                            onChange={(e) =>
+                              setAttributes((a) => ({ ...a, kecamatan: e.target.value }))
+                            }
+                            placeholder="Contoh: cilimus"
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">Keterangan</label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            value={attributes.keterangan}
+                            onChange={(e) =>
+                              setAttributes((a) => ({ ...a, keterangan: e.target.value }))
+                            }
+                            placeholder="Contoh: kw1"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                <section className="card">
+                  <h2 className="section-heading-lg">Ekspor</h2>
+
+                  <div className="field-block" style={{ maxWidth: 460 }}>
+                    <label className="field-label">
+                      Nama file hasil export (tanpa ekstensi)
+                    </label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      value={customFilename}
+                      onChange={(e) => setCustomFilename(e.target.value)}
+                      placeholder="Contoh: bidang_cilimus_01"
+                    />
+                  </div>
+
+                  <div className="export-btn-grid">
+                    <button
+                      type="button"
+                      className="btn-export"
+                      disabled={exportingFormat !== null}
+                      onClick={() => handleExport("geojson")}
+                    >
+                      {exportingFormat === "geojson" ? "Membuat..." : "Buat GeoJSON"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-export"
+                      disabled={exportingFormat !== null}
+                      onClick={() => handleExport("shapefile")}
+                    >
+                      {exportingFormat === "shapefile" ? "Membuat..." : "Buat Shapefile (.zip)"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-export"
+                      disabled={exportingFormat !== null}
+                      onClick={() => handleExport("geopackage")}
+                    >
+                      {exportingFormat === "geopackage" ? "Membuat..." : "Buat GeoPackage"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-export"
+                      disabled={exportingFormat !== null}
+                      onClick={() => handleExport("dxf")}
+                    >
+                      {exportingFormat === "dxf" ? "Membuat..." : "Buat DXF"}
+                    </button>
+                  </div>
+
+                  {exportError && <div className="error-banner" style={{ marginTop: 12 }}>{exportError}</div>}
+
+                  {lastExport && (
+                    <div className="success-banner" style={{ marginTop: 12, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+                      <span>
+                        File <strong>{lastExport.filename}</strong> berhasil dibuat.{" "}
+                        <a
+                          href={lastExport.download_url}
+                          download={lastExport.filename}
+                          className="download-link"
+                        >
+                          Unduh ulang
+                        </a>
+                      </span>
+                      <button
+                        type="button"
+                        className="primary-btn"
+                        onClick={() => setStep("hasil")}
+                      >
+                        Lihat Layout Hasil Export →
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="format-guide-box">
+                    <div className="format-guide-title">Panduan Format untuk Software Pemetaan &amp; CAD:</div>
+                    <ul>
+                      <li>
+                        <strong>QGIS:</strong> Gunakan <strong>GeoPackage (.gpkg)</strong>, <strong>GeoJSON (.geojson)</strong>, atau <strong>Shapefile (.zip)</strong>. Disarankan <em>GeoPackage</em> agar semua kolom keterangan bidang tetap utuh.
+                      </li>
+                      <li>
+                        <strong>ArcGIS:</strong> Gunakan <strong>Shapefile (.zip)</strong> (ekstrak <code>.zip</code> lalu buka file <code>.shp</code>) atau <strong>GeoPackage (.gpkg)</strong>.
+                      </li>
+                      <li>
+                        <strong>AutoCAD / Civil 3D:</strong> Gunakan <strong>DXF (.dxf)</strong> (berisi garis poligon tertutup <code>LWPOLYLINE</code> + teks keterangan bila diisi).
+                      </li>
+                    </ul>
+                  </div>
+
+                  <p className="caption-text">
+                    Koordinat dalam <strong>meter</strong> pada {projectedCrs}. DXF berisi bentuk polygon saja (+ keterangan bila diisi) dan tidak menyimpan CRS; catat EPSG-nya.
+                  </p>
+                  <p className="caption-text" style={{ marginTop: 6 }}>
+                    File juga tersimpan di folder <code>output/</code> .
+                  </p>
+                </section>
+              </div>
+            )}
+          </div>
         )}
 
+        {/* STEP 6: HASIL EXPORT */}
         {step === "hasil" && (
-          <section className="content-card">
-            <h2>6. Layout Hasil Export</h2>
-            <ExportPreviewLayout />
-          </section>
+          <div className="page-container">
+            <h1 className="page-title">Hasil Export</h1>
+            <p className="page-subtitle">
+              Pilih file <code>.dxf</code> atau <code>.dwg</code> hasil export untuk melihat pratinjau layout poligon CAD-nya.
+            </p>
+            <div className="card">
+              <ExportPreviewLayout />
+            </div>
+          </div>
         )}
       </main>
     </div>
