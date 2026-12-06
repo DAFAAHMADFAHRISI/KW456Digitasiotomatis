@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from services.cad_export_service import (
     compute_metric_stats,
+    export_parcel_data,
     export_polygon_to_cad,
     geojson_from_pixels,
 )
@@ -28,10 +29,12 @@ ROOT_DIR = Path(__file__).resolve().parent
 STORAGE_ROOT = ROOT_DIR / "storage"
 UPLOADS_DIR = STORAGE_ROOT / "uploads"
 EXPORTS_DIR = STORAGE_ROOT / "exports"
+OUTPUT_DIR = ROOT_DIR / "output"
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Land Digitizer (Stateless)", version="2.0.0")
 
@@ -49,9 +52,17 @@ app.mount("/storage", StaticFiles(directory=str(STORAGE_ROOT)), name="storage")
 class ExportPayload(BaseModel):
     pixel_points: List[List[int]]
     meters_per_pixel: float = 0.25
-    projected_crs: str = "EPSG:32748"
+    projected_crs: str = "EPSG:23836"
     custom_filename: Optional[str] = None
-    export_format: str = "dwg"
+    export_format: str = "dxf"
+    anchor_x: Optional[float] = None
+    anchor_y: Optional[float] = None
+    nama_pemilik: Optional[str] = None
+    no_hak: Optional[str] = None
+    nib: Optional[str] = None
+    desa: Optional[str] = None
+    kecamatan: Optional[str] = None
+    keterangan: Optional[str] = None
 
 
 @app.get("/health")
@@ -134,12 +145,11 @@ async def upload_and_detect(
 
 @app.post("/api/export")
 def export_cad(payload: ExportPayload) -> dict:
-    """Export edited pixel polygon directly to DWG/DXF/GeoJSON without database."""
+    """Export edited pixel polygon to GeoJSON/Shapefile/GeoPackage/DXF without database."""
     if len(payload.pixel_points) < 3:
         raise HTTPException(status_code=400, detail="Minimal 3 titik poligon.")
 
     pts = [(int(p[0]), int(p[1])) for p in payload.pixel_points]
-    geojson_geom = geojson_from_pixels(pts, meters_per_pixel=payload.meters_per_pixel)
 
     raw_stem = (payload.custom_filename or "").strip()
     if raw_stem:
@@ -149,12 +159,26 @@ def export_cad(payload: ExportPayload) -> dict:
         clean_stem = ""
     stem = clean_stem or f"hasil_digitasi_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
 
-    result = export_polygon_to_cad(
-        geojson_geom=geojson_geom,
+    attributes = {
+        "nama_pemilik": payload.nama_pemilik or "",
+        "no_hak": payload.no_hak or "",
+        "nib": payload.nib or "",
+        "desa": payload.desa or "",
+        "kecamatan": payload.kecamatan or "",
+        "keterangan": payload.keterangan or "",
+    }
+
+    result = export_parcel_data(
+        pixel_points=pts,
         export_format=payload.export_format,
         output_dir=EXPORTS_DIR,
         filename_stem=stem,
+        meters_per_pixel=payload.meters_per_pixel,
         target_projected_crs=payload.projected_crs,
+        anchor_x=payload.anchor_x,
+        anchor_y=payload.anchor_y,
+        attributes=attributes,
+        extra_output_dir=OUTPUT_DIR,
     )
 
     return {
@@ -162,6 +186,7 @@ def export_cad(payload: ExportPayload) -> dict:
         "actual_format": result.actual_format,
         "filename": result.filename,
         "download_url": f"/api/exports/download/{result.filename}",
+        "output_path": f"output/{result.filename}",
         "note": result.note,
     }
 
