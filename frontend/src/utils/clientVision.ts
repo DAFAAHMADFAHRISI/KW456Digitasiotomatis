@@ -147,7 +147,7 @@ function erodeMask(
   return out;
 }
 
-function douglasPeucker(
+function rdpOpen(
   pts: [number, number][],
   eps: number
 ): [number, number][] {
@@ -156,25 +156,51 @@ function douglasPeucker(
   const last = pts[pts.length - 1];
   const dx = last[0] - first[0];
   const dy = last[1] - first[1];
-  const len = Math.hypot(dx, dy) || 1;
+  const len = Math.hypot(dx, dy);
 
   let maxDist = -1;
   let index = 0;
   for (let i = 1; i < pts.length - 1; i++) {
     const dist =
-      Math.abs(dy * pts[i][0] - dx * pts[i][1] + last[0] * first[1] - last[1] * first[0]) /
-      len;
+      len < 1e-6
+        ? Math.hypot(pts[i][0] - first[0], pts[i][1] - first[1])
+        : Math.abs(dy * pts[i][0] - dx * pts[i][1] + last[0] * first[1] - last[1] * first[0]) /
+          len;
     if (dist > maxDist) {
       maxDist = dist;
       index = i;
     }
   }
   if (maxDist > eps) {
-    const left = douglasPeucker(pts.slice(0, index + 1), eps);
-    const right = douglasPeucker(pts.slice(index), eps);
+    const left = rdpOpen(pts.slice(0, index + 1), eps);
+    const right = rdpOpen(pts.slice(index), eps);
     return [...left.slice(0, -1), ...right];
   }
   return [first, last];
+}
+
+function douglasPeucker(
+  pts: [number, number][],
+  eps: number
+): [number, number][] {
+  if (pts.length <= 3) return pts;
+  const p0 = pts[0];
+  let farIdx = 0;
+  let farDist = -1;
+  for (let i = 1; i < pts.length; i++) {
+    const d = Math.hypot(pts[i][0] - p0[0], pts[i][1] - p0[1]);
+    if (d > farDist) {
+      farDist = d;
+      farIdx = i;
+    }
+  }
+  if (farIdx === 0 || farIdx === pts.length - 1) {
+    return rdpOpen(pts, eps);
+  }
+  const firstHalf = rdpOpen(pts.slice(0, farIdx + 1), eps);
+  const secondHalf = rdpOpen([...pts.slice(farIdx), pts[0]], eps);
+  const combined = [...firstHalf.slice(0, -1), ...secondHalf.slice(0, -1)];
+  return combined.length >= 3 ? combined : pts;
 }
 
 function polygonArea(pts: [number, number][]): number {
@@ -891,7 +917,7 @@ export async function detectImageInBrowser(
     const rawSimplified = douglasPeucker(rawBoundary, Math.max(6, peri * 0.025));
     if (rawSimplified.length < 3) continue;
 
-    const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.048, 20);
+    const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.025, 12);
     const snapped = snapPolygonToLines(simplified, thickOrYellow, w, h);
     const polyArea = polygonArea(snapped);
     if (polyArea < imgArea * 0.015) continue;
