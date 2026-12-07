@@ -664,6 +664,31 @@ function dilateMask2x2(mask: Uint8Array, w: number, h: number): Uint8Array {
   return out;
 }
 
+function convexHull2D(pts: [number, number][]): [number, number][] {
+  if (pts.length <= 3) return pts;
+  const sorted = [...pts].sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const cross = (o: [number, number], a: [number, number], b: [number, number]) =>
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower: [number, number][] = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: [number, number][] = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return [...lower, ...upper];
+}
+
 function scorePerEdgeThickness(
   pts: [number, number][],
   thickDark: Uint8Array,
@@ -867,6 +892,53 @@ export async function detectImageInBrowser(
         area: polyArea / (scale * scale),
         score,
       });
+    }
+    if (allCandidates.length === 0) {
+      // Fallback for gapped/dashed yellow border: ConvexHull of largest yellow component
+      const visitedC = new Uint8Array(imgArea);
+      for (let start = 0; start < imgArea; start++) {
+        if (!closedYellow[start] || visitedC[start]) continue;
+        const queue = [start];
+        visitedC[start] = 1;
+        const compPts: [number, number][] = [];
+        let minX = w, minY = h, maxX = 0, maxY = 0;
+        for (let q = 0; q < queue.length; q++) {
+          const idx = queue[q];
+          const x = idx % w;
+          const y = (idx - x) / w;
+          if (q % 2 === 0) compPts.push([x, y]);
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
+            if (n >= 0 && n < imgArea && closedYellow[n] && !visitedC[n]) {
+              if (Math.abs((n % w) - x) <= 1) {
+                visitedC[n] = 1;
+                queue.push(n);
+              }
+            }
+          }
+        }
+        const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
+        if (bboxArea < imgArea * 0.02 || bboxArea > imgArea * 0.75 || compPts.length < 12) continue;
+        const hull = convexHull2D(compPts);
+        const simp = simplifyParcelPolygon(
+          douglasPeucker(hull, Math.max(6, Math.hypot(w, h) * 0.015)),
+          Math.hypot(w, h),
+          0.025,
+          12
+        );
+        const snapped = snapPolygonToLines(simp, boundaryMask, w, h);
+        const polyArea = polygonArea(snapped);
+        if (polyArea >= imgArea * 0.015) {
+          allCandidates.push({
+            pts: snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]),
+            area: polyArea / (scale * scale),
+            score: 180 * Math.pow(polyArea / imgArea, 0.18),
+          });
+        }
+      }
     }
     if (allCandidates.length > 0) break;
   }
