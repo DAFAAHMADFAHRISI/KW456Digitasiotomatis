@@ -67,6 +67,3 @@ Buka browser ke: **`http://127.0.0.1:8000`**
   npm run dev
   ```
   Buka browser ke **`http://127.0.0.1:5173`**.
-
-
-weckrjvnuehryewbru
