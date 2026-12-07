@@ -7,8 +7,9 @@ import {
   type SyntheticEvent,
 } from "react";
 import type { DetectedObjectItem } from "../types/geospatial";
+import { detectParcelFromClick } from "../utils/clientVision";
 
-type EditMode = "move" | "add" | "delete" | "draw" | "view";
+type EditMode = "move" | "add" | "delete" | "draw" | "flood" | "view";
 
 interface InteractivePolygonOverlayProps {
   imageUrl: string;
@@ -126,6 +127,8 @@ export function InteractivePolygonOverlay({
   const [contrast, setContrast] = useState(100);
   const [zoom, setZoom] = useState(1);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [floodBusy, setFloodBusy] = useState(false);
+  const [floodError, setFloodError] = useState<string | null>(null);
   const [showDetectedOverlay, setShowDetectedOverlay] = useState(false);
   const [showCandidates, setShowCandidates] = useState(true);
   const [showFinalPolygon, setShowFinalPolygon] = useState(true);
@@ -141,6 +144,8 @@ export function InteractivePolygonOverlay({
     setDraggingIdx(null);
     setDragSnapshot(null);
     setSavedMsg(null);
+    setFloodError(null);
+    setFloodBusy(false);
   }, [activeId, imageUrl]);
 
   const activePoints = editMode === "draw" ? draftPoints : points;
@@ -236,7 +241,27 @@ export function InteractivePolygonOverlay({
     onChangePoints(nextPts);
   }
 
-  function handleSvgClick(e: MouseEvent<SVGSVGElement>) {
+  async function handleSvgClick(e: MouseEvent<SVGSVGElement>) {
+    if (editMode === "flood") {
+      if (floodBusy) return;
+      const coords = clientToImageCoords(e.clientX, e.clientY);
+      if (!coords) return;
+      setFloodBusy(true);
+      setFloodError(null);
+      try {
+        const pts = await detectParcelFromClick(imageUrl, coords[0], coords[1]);
+        commitWithHistory(pts);
+        setEditMode("move");
+        setSavedMsg("Bidang terdeteksi dari klik");
+      } catch (err) {
+        setFloodError(
+          err instanceof Error ? err.message : "Gagal mendeteksi bidang dari titik klik."
+        );
+      } finally {
+        setFloodBusy(false);
+      }
+      return;
+    }
     if (editMode !== "draw") return;
     const coords = clientToImageCoords(e.clientX, e.clientY);
     if (!coords) return;
@@ -248,7 +273,7 @@ export function InteractivePolygonOverlay({
   }
 
   function handlePointerDown(e: PointerEvent<SVGSVGElement>) {
-    if (editMode === "view" || editMode === "draw") return;
+    if (editMode === "view" || editMode === "draw" || editMode === "flood") return;
 
     if (editMode === "move") {
       const idx = findNearestVertex(e.clientX, e.clientY);
@@ -410,14 +435,30 @@ export function InteractivePolygonOverlay({
           <span className="muted-sm">
             {editMode === "draw"
               ? `Klik titik sudut bidang (${draftPoints.length} titik), lalu klik Selesai Gambar`
-              : "Geser titik biru untuk edit · Klik (+) tambah sudut · Klik kanan hapus sudut"}
+              : editMode === "flood"
+                ? floodBusy
+                  ? "Mendeteksi bidang dari titik klik..."
+                  : "Klik di area dalam bidang tanah untuk mengisi batas otomatis"
+                : "Geser titik biru untuk edit · Klik (+) tambah sudut · Klik kanan hapus sudut"}
           </span>
           <div className="overlay-actions">
             {savedMsg && <span className="saved-pill">{savedMsg}</span>}
             <button
               type="button"
+              className={editMode === "flood" ? "primary-btn" : "secondary-btn"}
+              disabled={floodBusy}
+              onClick={() => {
+                setFloodError(null);
+                setEditMode((m) => (m === "flood" ? "move" : "flood"));
+              }}
+            >
+              {editMode === "flood" ? "Batal Klik Bidang" : "Klik Dalam Bidang"}
+            </button>
+            <button
+              type="button"
               className={editMode === "draw" ? "primary-btn" : "secondary-btn"}
               onClick={() => {
+                setFloodError(null);
                 if (editMode === "draw") {
                   if (draftPoints.length >= 3) {
                     commitWithHistory(draftPoints);
@@ -444,6 +485,11 @@ export function InteractivePolygonOverlay({
         </div>
 
         <div className="brightness-bar">
+          {floodError && (
+            <div className="error-banner" style={{ width: "100%", marginBottom: 8 }}>
+              {floodError}
+            </div>
+          )}
           <label className="slider-label">
             Kecerahan ({brightness}%)
             <input
