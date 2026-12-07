@@ -609,6 +609,84 @@ function pixelsToGeojson(
   return { type: "Polygon", coordinates: [ring] };
 }
 
+function erodeMask2x2(mask: Uint8Array, w: number, h: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h - 1; y++) {
+    for (let x = 0; x < w - 1; x++) {
+      const i = y * w + x;
+      if (mask[i] && mask[i + 1] && mask[i + w] && mask[i + w + 1]) {
+        out[i] = 1;
+      }
+    }
+  }
+  return out;
+}
+
+function dilateMask2x2(mask: Uint8Array, w: number, h: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h - 1; y++) {
+    for (let x = 0; x < w - 1; x++) {
+      if (mask[y * w + x]) {
+        const i = y * w + x;
+        out[i] = 1;
+        out[i + 1] = 1;
+        out[i + w] = 1;
+        out[i + w + 1] = 1;
+      }
+    }
+  }
+  return out;
+}
+
+function scorePerEdgeThickness(
+  pts: [number, number][],
+  thickDark: Uint8Array,
+  darkInk: Uint8Array,
+  yellowMask: Uint8Array,
+  w: number,
+  h: number
+): { minEdge: number; meanEdge: number } {
+  if (pts.length < 3) return { minEdge: 0, meanEdge: 0 };
+  const half = Math.max(3, Math.round(Math.min(w, h) * 0.009));
+  const scores: number[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % pts.length];
+    const len = Math.hypot(x2 - x1, y2 - y1);
+    if (len < 6) continue;
+    const samples = Math.max(8, Math.floor(len / 3));
+    let hits = 0;
+    for (let s = 1; s < samples; s++) {
+      const t = s / samples;
+      const sx = Math.round(x1 + t * (x2 - x1));
+      const sy = Math.round(y1 + t * (y2 - y1));
+      const x0 = Math.max(0, sx - half);
+      const xEnd = Math.min(w - 1, sx + half);
+      const y0 = Math.max(0, sy - half);
+      const yEnd = Math.min(h - 1, sy + half);
+      let hasThick = false;
+      let darkCount = 0;
+      let total = 0;
+      for (let yy = y0; yy <= yEnd; yy++) {
+        for (let xx = x0; xx <= xEnd; xx++) {
+          const idx = yy * w + xx;
+          total++;
+          if (thickDark[idx] || yellowMask[idx]) hasThick = true;
+          if (darkInk[idx]) darkCount++;
+        }
+      }
+      if (hasThick) hits += 1;
+      else if (total > 0 && darkCount / total > 0.22) hits += 0.4;
+    }
+    scores.push(hits / Math.max(1, samples - 1));
+  }
+  if (scores.length === 0) return { minEdge: 0, meanEdge: 0 };
+  return {
+    minEdge: Math.min(...scores),
+    meanEdge: scores.reduce((a, b) => a + b, 0) / scores.length,
+  };
+}
+
 export async function detectImageInBrowser(
   file: File,
   metersPerPixel: number
@@ -624,7 +702,6 @@ export async function detectImageInBrowser(
   const origW = img.naturalWidth;
   const origH = img.naturalHeight;
 
-  // Downscale for fast browser processing while preserving exact scaling back
   const maxDim = 900;
   const scale = Math.min(1, maxDim / Math.max(origW, origH));
   const w = Math.max(1, Math.round(origW * scale));
@@ -639,172 +716,79 @@ export async function detectImageInBrowser(
   autoEnhanceImageData(data, w, h);
 
   const imgArea = w * h;
-  const stages: [number, number, number][] = [
-    [35, 110, Math.max(2, Math.round(Math.min(w, h) * 0.005))],
-    [20, 115, Math.max(3, Math.round(Math.min(w, h) * 0.01))],
-  ];
+  const sats = new Uint8Array(imgArea);
+  const hues = new Float32Array(imgArea);
+  const vals = new Float32Array(imgArea);
+  const lums = new Float32Array(imgArea);
+  for (let i = 0; i < imgArea; i++) {
+    const r = data[i * 4];
+    const g = data[i * 4 + 1];
+    const b = data[i * 4 + 2];
+    lums[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    const [hh, ss, vv] = rgbToHsv(r, g, b);
+    hues[i] = hh;
+    sats[i] = Math.round(ss);
+    vals[i] = vv;
+  }
 
-  const detected: DetectedObjectItem[] = [];
-
-  for (const [sMin, vMin, rad] of stages) {
-    const yellowMask = new Uint8Array(w * h);
-    const vividMask = new Uint8Array(w * h);
-    const boundaryMask = new Uint8Array(w * h);
-    let yellowCount = 0;
-
-    for (let i = 0; i < w * h; i++) {
-      const r = data[i * 4];
-      const g = data[i * 4 + 1];
-      const b = data[i * 4 + 2];
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const [hh, ss, vv] = rgbToHsv(r, g, b);
-      if (hh >= 14 && hh <= 48 && ss >= sMin && vv >= vMin) {
-        yellowMask[i] = 1;
-        boundaryMask[i] = 1;
-        yellowCount++;
-        if (ss >= 65 && vv >= 120) vividMask[i] = 1;
-      } else if (lum < 125) {
-        boundaryMask[i] = 1;
-      }
-    }
-    if (yellowCount < imgArea * 0.0008) continue;
-
-    // Close tiny gaps in yellow border, then fill enclosed loops from exterior!
-    const dilatedYellow = dilateMask(yellowMask, w, h, rad);
-    const filledInteriors = fillClosedLoops(dilatedYellow, w, h);
-
-    // Combine filled interiors (expanded back by rad to touch the yellow centerline) OR solid yellow blobs
-    const targetMask = new Uint8Array(w * h);
-    const expandedInterior = dilateMask(filledInteriors, w, h, Math.max(1, rad - 1));
-    const erodedYellow = erodeMask(dilatedYellow, w, h, rad);
-    let anyInterior = 0;
-    for (let i = 0; i < w * h; i++) {
-      if (expandedInterior[i]) {
-        targetMask[i] = 1;
-        anyInterior++;
-      }
-    }
-    if (anyInterior < imgArea * 0.015) {
-      for (let i = 0; i < w * h; i++) targetMask[i] = erodedYellow[i];
-    }
-
-    // Connected components on targetMask
-    const visited = new Uint8Array(w * h);
-    const candidates: { pts: [number, number][]; area: number; score: number }[] = [];
-
-    for (let start = 0; start < w * h; start++) {
-      if (!targetMask[start] || visited[start]) continue;
-      const queue = [start];
-      visited[start] = 1;
-      const compPixels: number[] = [];
-      let minX = w, minY = h, maxX = 0, maxY = 0;
-
-      for (let q = 0; q < queue.length; q++) {
-        const idx = queue[q];
-        compPixels.push(idx);
-        const x = idx % w;
-        const y = (idx - x) / w;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-
-        const neighbors = [idx - 1, idx + 1, idx - w, idx + w];
-        for (const n of neighbors) {
-          if (n >= 0 && n < w * h && targetMask[n] && !visited[n]) {
-            const nx = n % w;
-            if (Math.abs(nx - x) <= 1) {
-              visited[n] = 1;
-              queue.push(n);
-            }
-          }
-        }
-      }
-
-      const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
-      if (bboxArea < imgArea * 0.02 || bboxArea > imgArea * 0.92) continue;
-
-      const compMask = new Uint8Array(w * h);
-      let vividHits = 0;
-      for (const p of compPixels) {
-        compMask[p] = 1;
-        if (vividMask[p]) vividHits++;
-      }
-
-      const rawBoundary = traceOuterBoundary(compMask, w, h);
-      if (rawBoundary.length < 12) continue;
-
-      const peri = polygonPerimeter(rawBoundary);
-      const rawSimplified = douglasPeucker(rawBoundary, Math.max(3, peri * 0.01));
-      if (rawSimplified.length < 3) continue;
-
-      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h));
-      const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
-      const polyArea = polygonArea(snapped);
-      if (polyArea < imgArea * 0.02) continue;
-
-      const hollowFactor = Math.max(0.25, 1.15 - compPixels.length / Math.max(1, polyArea));
-      const vividRatio = vividHits / Math.max(1, compPixels.length);
-      const score = vividRatio * 100 * hollowFactor * Math.pow(polyArea / imgArea, 0.25);
-
-      const scaledPts: [number, number][] = snapped.map(([x, y]) => [
-        Math.round(x / scale),
-        Math.round(y / scale),
-      ]);
-      candidates.push({ pts: scaledPts, area: polyArea / (scale * scale), score });
-    }
-
-    if (candidates.length > 0) {
-      candidates.sort((a, b) => b.score - a.score);
-      candidates.slice(0, 5).forEach((c, idx) => {
-        const periPx = polygonPerimeter(c.pts);
-        detected.push({
-          id: idx + 1,
-          index: idx + 1,
-          object_type: "land_parcel",
-          confidence_score: 0.94,
-          pixel_points: c.pts,
-          pixel_area: Math.round(c.area),
-          area_sqm: Number((c.area * metersPerPixel * metersPerPixel).toFixed(2)),
-          perimeter_m: Number((periPx * metersPerPixel).toFixed(2)),
-          geojson: pixelsToGeojson(c.pts, metersPerPixel),
-          validation_status: "ready",
-        });
-      });
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < imgArea; i++) hist[sats[i]]++;
+  let acc = 0;
+  let medianS = 0;
+  for (let s = 0; s < 256; s++) {
+    acc += hist[s];
+    if (acc >= imgArea / 2) {
+      medianS = s;
       break;
     }
   }
 
-  // Fallback: thick black border detection via enclosed-loop fill & border-darkness scoring
-  if (detected.length === 0) {
-    const dark = new Uint8Array(w * h);
-    const boundaryMask = new Uint8Array(w * h);
-    for (let i = 0; i < w * h; i++) {
-      const lum =
-        0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
-      if (lum < 115) {
-        dark[i] = 1;
-        boundaryMask[i] = 1;
-      } else if (lum < 145) {
-        boundaryMask[i] = 1;
+  const darkInk = new Uint8Array(imgArea);
+  const veryDark = new Uint8Array(imgArea);
+  const yellowMaskGlobal = new Uint8Array(imgArea);
+  const boundaryMask = new Uint8Array(imgArea);
+  const ySatMin = Math.max(45, medianS + 22);
+  for (let i = 0; i < imgArea; i++) {
+    if (lums[i] < 120) darkInk[i] = 1;
+    if (lums[i] < 105) veryDark[i] = 1;
+    const isYellow = hues[i] >= 15 && hues[i] <= 45 && sats[i] >= ySatMin && vals[i] >= 110;
+    if (isYellow) yellowMaskGlobal[i] = 1;
+    if (lums[i] < 135 || isYellow) boundaryMask[i] = 1;
+  }
+
+  const thickDark =
+    Math.min(w, h) < 600
+      ? dilateMask2x2(erodeMask2x2(veryDark, w, h), w, h)
+      : dilateMask(erodeMask(veryDark, w, h, 1), w, h, 1);
+
+  const allCandidates: { pts: [number, number][]; area: number; score: number }[] = [];
+
+  // 1. Paper-relative yellow border detection
+  const stages: [number, number, number][] = [
+    [Math.max(42, medianS + 28), 110, Math.max(2, Math.round(Math.min(w, h) * 0.006))],
+    [Math.max(32, medianS + 18), 120, Math.max(3, Math.round(Math.min(w, h) * 0.011))],
+  ];
+  for (const [sMin, vMin, rad] of stages) {
+    if (sMin >= 240) continue;
+    const yMask = new Uint8Array(imgArea);
+    let yCount = 0;
+    for (let i = 0; i < imgArea; i++) {
+      if (hues[i] >= 15 && hues[i] <= 45 && sats[i] >= sMin && vals[i] >= vMin) {
+        yMask[i] = 1;
+        yCount++;
       }
     }
+    if (yCount < imgArea * 0.0012 || yCount > imgArea * 0.45) continue;
 
-    const closeRad = Math.max(1, Math.round(Math.min(w, h) * 0.004));
-    const sealedDark = dilateMask(dark, w, h, closeRad);
-    const filledInteriors = fillClosedLoops(sealedDark, w, h);
-    const targetBlack = dilateMask(filledInteriors, w, h, closeRad);
-
-    const visited = new Uint8Array(w * h);
-    const blackCands: { pts: [number, number][]; area: number; score: number }[] = [];
-
-    for (let start = 0; start < w * h; start++) {
-      if (!targetBlack[start] || visited[start]) continue;
+    const dilatedYellow = dilateMask(yMask, w, h, rad);
+    const filledInteriors = fillClosedLoops(dilatedYellow, w, h);
+    const visited = new Uint8Array(imgArea);
+    for (let start = 0; start < imgArea; start++) {
+      if (!filledInteriors[start] || visited[start]) continue;
       const queue = [start];
       visited[start] = 1;
       const compPixels: number[] = [];
       let minX = w, minY = h, maxX = 0, maxY = 0;
-
       for (let q = 0; q < queue.length; q++) {
         const idx = queue[q];
         compPixels.push(idx);
@@ -814,9 +798,8 @@ export async function detectImageInBrowser(
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
         if (y > maxY) maxY = y;
-
         for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
-          if (n >= 0 && n < w * h && targetBlack[n] && !visited[n]) {
+          if (n >= 0 && n < imgArea && filledInteriors[n] && !visited[n]) {
             if (Math.abs((n % w) - x) <= 1) {
               visited[n] = 1;
               queue.push(n);
@@ -824,60 +807,123 @@ export async function detectImageInBrowser(
           }
         }
       }
-
       const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
-      if (bboxArea < imgArea * 0.02 || bboxArea > imgArea * 0.85) continue;
+      if (bboxArea < imgArea * 0.015 || bboxArea > imgArea * 0.70) continue;
+      const touches =
+        Number(minX <= 2) + Number(minY <= 2) + Number(maxX >= w - 3) + Number(maxY >= h - 3);
+      if (touches >= 3) continue;
 
-      const compMask = new Uint8Array(w * h);
+      const compMask = new Uint8Array(imgArea);
       for (const p of compPixels) compMask[p] = 1;
       const rawBoundary = traceOuterBoundary(compMask, w, h);
       if (rawBoundary.length < 12) continue;
-
-      // Score by how dark/thick the border pixels are along this boundary
-      let darkHits = 0;
-      for (const [bx, by] of rawBoundary) {
-        const bIdx = by * w + bx;
-        if (dark[bIdx]) darkHits++;
-      }
-      const darkRatio = darkHits / Math.max(1, rawBoundary.length);
-
       const peri = polygonPerimeter(rawBoundary);
-      const rawSimplified = douglasPeucker(rawBoundary, Math.max(6, peri * 0.028));
+      const rawSimplified = douglasPeucker(rawBoundary, Math.max(3.5, peri * 0.012));
       if (rawSimplified.length < 3) continue;
-
-      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.048, 20);
+      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h));
       const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
       const polyArea = polygonArea(snapped);
-      if (polyArea < imgArea * 0.02) continue;
+      if (polyArea < imgArea * 0.015) continue;
 
-      const score = darkRatio * 100 * Math.pow(polyArea / imgArea, 0.35);
-      blackCands.push({
-        pts: snapped.map(([x, y]) => [
-          Math.round(x / scale),
-          Math.round(y / scale),
-        ]),
+      const { minEdge, meanEdge } = scorePerEdgeThickness(
+        snapped,
+        thickDark,
+        darkInk,
+        yellowMaskGlobal,
+        w,
+        h
+      );
+      const score = (40 + meanEdge * 180 + minEdge * 220) * Math.pow(polyArea / imgArea, 0.18);
+      allCandidates.push({
+        pts: snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]),
         area: polyArea / (scale * scale),
         score,
       });
     }
+    if (allCandidates.length > 0) break;
+  }
 
-    blackCands.sort((a, b) => b.score - a.score);
-    blackCands.slice(0, 5).forEach((c, idx) => {
-      const periPx = polygonPerimeter(c.pts);
-      detected.push({
-        id: idx + 1,
-        index: idx + 1,
-        object_type: "land_parcel",
-        confidence_score: 0.91,
-        pixel_points: c.pts,
-        pixel_area: Math.round(c.area),
-        area_sqm: Number((c.area * metersPerPixel * metersPerPixel).toFixed(2)),
-        perimeter_m: Number((periPx * metersPerPixel).toFixed(2)),
-        geojson: pixelsToGeojson(c.pts, metersPerPixel),
-        validation_status: "ready",
-      });
+  // 2. Thick dark border detection (e.g. parcel 05709) with text-dent smoothing
+  const closeRad = Math.max(1, Math.round(Math.min(w, h) * 0.005));
+  const sealedThick = dilateMask(thickDark, w, h, closeRad);
+  const filledThick = fillClosedLoops(sealedThick, w, h);
+  const smoothRad = Math.max(5, Math.round(Math.min(w, h) * 0.025));
+
+  const visitedT = new Uint8Array(imgArea);
+  for (let start = 0; start < imgArea; start++) {
+    if (!filledThick[start] || visitedT[start]) continue;
+    const queue = [start];
+    visitedT[start] = 1;
+    const compPixels: number[] = [];
+    let minX = w, minY = h, maxX = 0, maxY = 0;
+    for (let q = 0; q < queue.length; q++) {
+      const idx = queue[q];
+      compPixels.push(idx);
+      const x = idx % w;
+      const y = (idx - x) / w;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
+        if (n >= 0 && n < imgArea && filledThick[n] && !visitedT[n]) {
+          if (Math.abs((n % w) - x) <= 1) {
+            visitedT[n] = 1;
+            queue.push(n);
+          }
+        }
+      }
+    }
+    const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
+    if (bboxArea < imgArea * 0.015 || bboxArea > imgArea * 0.70) continue;
+
+    const compMask = new Uint8Array(imgArea);
+    for (const p of compPixels) compMask[p] = 1;
+    const smoothedMask = erodeMask(dilateMask(compMask, w, h, smoothRad), w, h, smoothRad);
+    const rawBoundary = traceOuterBoundary(smoothedMask, w, h);
+    if (rawBoundary.length < 12) continue;
+
+    const peri = polygonPerimeter(rawBoundary);
+    const rawSimplified = douglasPeucker(rawBoundary, Math.max(5, peri * 0.025));
+    if (rawSimplified.length < 3) continue;
+
+    const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.048, 20);
+    const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
+    const polyArea = polygonArea(snapped);
+    if (polyArea < imgArea * 0.015) continue;
+
+    const { minEdge, meanEdge } = scorePerEdgeThickness(
+      snapped,
+      thickDark,
+      darkInk,
+      yellowMaskGlobal,
+      w,
+      h
+    );
+    const score = (120 + meanEdge * 180 + minEdge * 220) * Math.pow(polyArea / imgArea, 0.18);
+    allCandidates.push({
+      pts: snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]),
+      area: polyArea / (scale * scale),
+      score,
     });
   }
+
+  allCandidates.sort((a, b) => b.score - a.score);
+  const detected: DetectedObjectItem[] = allCandidates.slice(0, 1).map((c, idx) => {
+    const periPx = polygonPerimeter(c.pts);
+    return {
+      id: idx + 1,
+      index: idx + 1,
+      object_type: "land_parcel",
+      confidence_score: 0.94,
+      pixel_points: c.pts,
+      pixel_area: Math.round(c.area),
+      area_sqm: Number((c.area * metersPerPixel * metersPerPixel).toFixed(2)),
+      perimeter_m: Number((periPx * metersPerPixel).toFixed(2)),
+      geojson: pixelsToGeojson(c.pts, metersPerPixel),
+      validation_status: "ready",
+    };
+  });
 
   return {
     file_id: 1,
