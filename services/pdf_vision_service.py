@@ -1,10 +1,13 @@
-"""OpenCV black/yellow boundary detection for uploaded map images."""
+"""Pure NumPy + SciPy + Pillow + Shapely boundary detection (without OpenCV)."""
 
+import io
 from dataclasses import dataclass
 from typing import List, Tuple
 
-import cv2
 import numpy as np
+from PIL import Image, ImageDraw
+from scipy import ndimage
+from shapely.geometry import Polygon
 
 
 @dataclass
@@ -29,17 +32,17 @@ class DetectedCandidate:
 
 
 def decode_direct_image(image_bytes: bytes) -> ExtractedImageResult:
-    """Decode a direct PNG/JPG/TIFF upload into normalized PNG bytes."""
-    arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    mat = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if mat is None:
-        raise ValueError("File gambar tidak dapat dibaca.")
-    ok, png_buf = cv2.imencode(".png", mat)
-    if not ok:
-        raise ValueError("Gagal mengonversi gambar ke PNG.")
-    h, w = mat.shape[:2]
+    """Decode a direct PNG/JPG/TIFF/BMP/WEBP upload into normalized PNG bytes."""
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    except Exception as exc:
+        raise ValueError("File gambar tidak dapat dibaca.") from exc
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    w, h = img.size
     return ExtractedImageResult(
-        image_bytes=png_buf.tobytes(),
+        image_bytes=buf.getvalue(),
         width=w,
         height=h,
         total_pages=1,
@@ -48,127 +51,123 @@ def decode_direct_image(image_bytes: bytes) -> ExtractedImageResult:
     )
 
 
-def _fit_line_pca(points_xy: np.ndarray) -> Tuple[float, float, float] | None:
-    """Fit a normalized line a*x + b*y + c = 0 via orthogonal PCA with outlier rejection."""
-    if len(points_xy) < 6:
-        return None
-    pts = points_xy.astype(np.float64)
-    for _ in range(2):
-        mean = pts.mean(axis=0)
-        centered = pts - mean
-        cov = np.cov(centered.T)
-        eigvals, eigvecs = np.linalg.eigh(cov)
-        normal = eigvecs[:, 0]  # eigenvector with smallest eigenvalue
-        a, b = float(normal[0]), float(normal[1])
-        c = -(a * float(mean[0]) + b * float(mean[1]))
-        dists = np.abs(pts[:, 0] * a + pts[:, 1] * b + c)
-        inliers = dists <= max(2.5, float(np.median(dists)) * 2.2)
-        if np.count_nonzero(inliers) < 6:
+def _rgb_to_hsv_np(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert uint8 RGB (H,W,3) to H (0..180), S (0..255), V (0..255)."""
+    arr = rgb.astype(np.float32) / 255.0
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    cmax = np.maximum(np.maximum(r, g), b)
+    cmin = np.minimum(np.minimum(r, g), b)
+    delta = cmax - cmin
+
+    h = np.zeros_like(cmax)
+    mask = delta > 1e-6
+    r_m = mask & (cmax == r)
+    g_m = mask & (cmax == g)
+    b_m = mask & (cmax == b)
+    h[r_m] = ((g[r_m] - b[r_m]) / delta[r_m]) % 6.0
+    h[g_m] = ((b[g_m] - r[g_m]) / delta[g_m]) + 2.0
+    h[b_m] = ((r[b_m] - g[b_m]) / delta[b_m]) + 4.0
+    h = (h * 30.0) % 180.0
+
+    s = np.where(cmax > 1e-6, (delta / np.maximum(cmax, 1e-6)) * 255.0, 0.0)
+    v = cmax * 255.0
+    return h, s, v
+
+
+def _disk_kernel(radius: int) -> np.ndarray:
+    """Create a boolean circular structuring element."""
+    r = max(1, int(radius))
+    y, x = np.ogrid[-r : r + 1, -r : r + 1]
+    return (x * x + y * y) <= (r * r)
+
+
+def _trace_outer_boundary(mask: np.ndarray) -> List[Tuple[int, int]]:
+    """Trace ordered outer contour points (x, y) of a boolean mask using Moore-neighbor tracing."""
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return []
+
+    # Start at topmost, leftmost foreground pixel
+    start_idx = int(np.lexsort((xs, ys))[0])
+    sx, sy = int(xs[start_idx]), int(ys[start_idx])
+
+    # 8-connected clockwise offsets: N, NE, E, SE, S, SW, W, NW
+    dirs = [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)]
+    pts: List[Tuple[int, int]] = [(sx, sy)]
+    cx, cy = sx, sy
+    back_dir = 6  # came from W
+
+    max_steps = int(h * w * 2)
+    for _ in range(max_steps):
+        found = False
+        for offset in range(8):
+            d = (back_dir + 1 + offset) % 8
+            nx, ny = cx + dirs[d][0], cy + dirs[d][1]
+            if 0 <= nx < w and 0 <= ny < h and mask[ny, nx]:
+                pts.append((nx, ny))
+                back_dir = (d + 4) % 8
+                cx, cy = nx, ny
+                found = True
+                break
+        if not found:
             break
-        pts = pts[inliers]
-    return (a, b, c)
+        if cx == sx and cy == sy and len(pts) > 3:
+            pts.pop()
+            break
+
+    return pts
 
 
-def _intersect_lines(
-    l1: Tuple[float, float, float], l2: Tuple[float, float, float]
-) -> Tuple[float, float] | None:
-    """Compute intersection of a1*x + b1*y + c1 = 0 and a2*x + b2*y + c2 = 0."""
-    a1, b1, c1 = l1
-    a2, b2, c2 = l2
-    det = a1 * b2 - a2 * b1
-    if abs(det) < 1e-4:
-        return None
-    x = (b1 * c2 - b2 * c1) / det
-    y = (c1 * a2 - c2 * a1) / det
-    return (x, y)
-
-
-def _snap_polygon_to_straight_lines(
-    pts: List[Tuple[int, int]], img_bgr: np.ndarray
-) -> List[Tuple[int, int]]:
-    """
-    Line Snapping: fit a straight line to the dark/yellow boundary pixels near
-    each polygon edge, then intersect adjacent fitted lines for crisp corners.
-    """
-    n = len(pts)
-    if n < 3:
+def _douglas_peucker(pts: List[Tuple[int, int]], epsilon: float) -> List[Tuple[int, int]]:
+    """Simplify a closed polygon using Ramer-Douglas-Peucker."""
+    if len(pts) <= 3:
         return pts
 
-    h, w = img_bgr.shape[:2]
-    diag = float((h * h + w * w) ** 0.5)
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    yellow = cv2.inRange(hsv, np.array([15, 28, 110]), np.array([45, 255, 255]))
-    boundary_mask = cv2.bitwise_or((gray < 125).astype(np.uint8) * 255, yellow)
+    def _rdp(seq: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+        if len(seq) <= 2:
+            return seq
+        a = np.array(seq[0], dtype=np.float64)
+        b = np.array(seq[-1], dtype=np.float64)
+        ab = b - a
+        ab_len = float(np.hypot(ab[0], ab[1]))
+        max_d = -1.0
+        max_i = 0
+        for i in range(1, len(seq) - 1):
+            p = np.array(seq[i], dtype=np.float64)
+            if ab_len < 1e-6:
+                d = float(np.hypot(p[0] - a[0], p[1] - a[1]))
+            else:
+                d = float(abs(ab[0] * (a[1] - p[1]) - (a[0] - p[0]) * ab[1]) / ab_len)
+            if d > max_d:
+                max_d = d
+                max_i = i
+        if max_d > epsilon:
+            left = _rdp(seq[: max_i + 1])
+            right = _rdp(seq[max_i:])
+            return left[:-1] + right
+        return [seq[0], seq[-1]]
 
-    corridor = max(5, int(round(min(h, w) * 0.012)))
-    fitted_lines: List[Tuple[float, float, float] | None] = []
-
-    for i in range(n):
-        p1 = np.array(pts[i], dtype=np.float64)
-        p2 = np.array(pts[(i + 1) % n], dtype=np.float64)
-        edge = p2 - p1
-        edge_len = float(np.linalg.norm(edge))
-        if edge_len < 12.0:
-            fitted_lines.append(None)
-            continue
-
-        # Trim 12% near corners so intersecting lines don't skew the fit
-        s1 = p1 + 0.12 * edge
-        s2 = p1 + 0.88 * edge
-        x0 = max(0, int(min(s1[0], s2[0]) - corridor))
-        x1 = min(w - 1, int(max(s1[0], s2[0]) + corridor))
-        y0 = max(0, int(min(s1[1], s2[1]) - corridor))
-        y1 = min(h - 1, int(max(s1[1], s2[1]) + corridor))
-
-        sub = boundary_mask[y0 : y1 + 1, x0 : x1 + 1]
-        ys, xs = np.where(sub > 0)
-        if len(xs) < 6:
-            fitted_lines.append(None)
-            continue
-
-        cand_pts = np.column_stack([xs + x0, ys + y0]).astype(np.float64)
-        seg = s2 - s1
-        seg_len2 = float(np.dot(seg, seg))
-        t = np.dot(cand_pts - s1, seg) / seg_len2
-        perp = np.abs(
-            (cand_pts[:, 0] - s1[0]) * seg[1] - (cand_pts[:, 1] - s1[1]) * seg[0]
-        ) / float(np.linalg.norm(seg))
-        mask = (t >= 0.0) & (t <= 1.0) & (perp <= corridor)
-        in_corridor = cand_pts[mask]
-        fitted_lines.append(_fit_line_pca(in_corridor))
-
-    max_shift = max(18.0, diag * 0.06)
-    snapped: List[Tuple[int, int]] = []
-    for i in range(n):
-        l_prev = fitted_lines[(i - 1) % n]
-        l_curr = fitted_lines[i]
-        orig = pts[i]
-        if l_prev is not None and l_curr is not None:
-            inter = _intersect_lines(l_prev, l_curr)
-            if inter is not None:
-                ix, iy = inter
-                shift = ((ix - orig[0]) ** 2 + (iy - orig[1]) ** 2) ** 0.5
-                if 0 <= ix < w and 0 <= iy < h and shift <= max_shift:
-                    snapped.append((int(round(ix)), int(round(iy))))
-                    continue
-        snapped.append(orig)
-
-    return snapped
+    # Split at the farthest point from the first point to handle closed loops cleanly
+    p0 = np.array(pts[0], dtype=np.float64)
+    dists = [float(np.hypot(p[0] - p0[0], p[1] - p0[1])) for p in pts]
+    far_idx = int(np.argmax(dists))
+    if far_idx == 0 or far_idx == len(pts) - 1:
+        return _rdp(pts)
+    first_half = _rdp(pts[: far_idx + 1])
+    second_half = _rdp(pts[far_idx:] + [pts[0]])
+    combined = first_half[:-1] + second_half[:-1]
+    return combined if len(combined) >= 3 else pts
 
 
 def _simplify_parcel_polygon(
     pts: List[Tuple[int, int]], img_diag: float
 ) -> List[Tuple[int, int]]:
-    """
-    Merge near-duplicate corner chamfers and remove near-collinear vertices
-    so parcel boundaries form crisp straight survey segments.
-    """
+    """Merge tiny near-duplicate vertices and drop near-collinear intermediate vertices."""
     if len(pts) <= 3:
         return pts
 
     min_edge = max(6.0, img_diag * 0.025)
-    # 1. Merge consecutive vertices closer than min_edge
     merged: List[Tuple[int, int]] = [pts[0]]
     for pt in pts[1:]:
         dx = pt[0] - merged[-1][0]
@@ -184,7 +183,6 @@ def _simplify_parcel_polygon(
     if len(merged) <= 3:
         return merged
 
-    # 2. Drop near-collinear intermediate vertices (< 12 deg bend)
     cos_thresh = float(np.cos(np.radians(12.0)))
     cleaned: List[Tuple[int, int]] = []
     n = len(merged)
@@ -205,443 +203,383 @@ def _simplify_parcel_polygon(
     return cleaned if len(cleaned) >= 3 else merged
 
 
-def _detect_yellow_black_parcel(img_bgr: np.ndarray) -> List[DetectedCandidate]:
+def _fit_line_weighted_pca(
+    points_xy: np.ndarray, weights: np.ndarray
+) -> Tuple[float, float, float] | None:
+    """Fit normalized line a*x + b*y + c = 0 via weighted orthogonal PCA with outlier rejection."""
+    if len(points_xy) < 6:
+        return None
+    pts = points_xy.astype(np.float64)
+    w = weights.astype(np.float64)
+    for _ in range(2):
+        w_sum = float(np.sum(w))
+        if w_sum <= 1e-6:
+            return None
+        mean = np.sum(pts * w[:, None], axis=0) / w_sum
+        centered = pts - mean
+        cov = (centered * w[:, None]).T @ centered / w_sum
+        _, eigvecs = np.linalg.eigh(cov)
+        normal = eigvecs[:, 0]
+        a, b = float(normal[0]), float(normal[1])
+        c = -(a * float(mean[0]) + b * float(mean[1]))
+        dists = np.abs(pts[:, 0] * a + pts[:, 1] * b + c)
+        inliers = dists <= max(2.2, float(np.median(dists)) * 2.0)
+        if np.count_nonzero(inliers) < 6:
+            break
+        pts = pts[inliers]
+        w = w[inliers]
+    return (a, b, c)
+
+
+def _intersect_lines(
+    l1: Tuple[float, float, float], l2: Tuple[float, float, float]
+) -> Tuple[float, float] | None:
+    """Compute intersection of two normalized lines."""
+    a1, b1, c1 = l1
+    a2, b2, c2 = l2
+    det = a1 * b2 - a2 * b1
+    if abs(det) < 1e-4:
+        return None
+    return ((b1 * c2 - b2 * c1) / det, (c1 * a2 - c2 * a1) / det)
+
+
+def _snap_polygon_to_straight_lines(
+    pts: List[Tuple[int, int]],
+    gray: np.ndarray,
+    yellow_mask: np.ndarray,
+) -> List[Tuple[int, int]]:
     """
-    Detect parcel polygon strictly along the yellow boundary box without
-    bleeding onto sepia/cream paper background or outer black road/margin lines.
-    Uses paper-relative saturation thresholding so cream/sepia paper is ignored.
+    Snap polygon edges onto the actual dark/yellow boundary pixels using
+    weighted orthogonal PCA (trimming corner tips so corner labels never skew edges).
     """
-    h, w = img_bgr.shape[:2]
-    img_area = float(h * w)
-    img_diag = float((h * h + w * w) ** 0.5)
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    median_s = float(np.median(hsv[:, :, 1]))
+    n = len(pts)
+    if n < 3:
+        return pts
 
-    stages = [
-        (max(45, int(median_s + 28)), 110, max(3, int(round(min(h, w) * 0.006)))),
-        (max(32, int(median_s + 18)), 120, max(5, int(round(min(h, w) * 0.012)))),
-    ]
+    h, w = gray.shape
+    diag = float((h * h + w * w) ** 0.5)
+    boundary_mask = (gray < 130) | yellow_mask
+    band_half = max(6, int(round(diag * 0.012)))
+    max_shift = max(12.0, diag * 0.03)
 
-    for s_min, v_min, k_size in stages:
-        if s_min >= 240:
-            continue
-        yellow_mask = cv2.inRange(
-            hsv, np.array([15, s_min, v_min]), np.array([45, 255, 255])
-        )
-        # Skip if mask covers too much of the image (likely background tint)
-        mask_ratio = float(np.count_nonzero(yellow_mask)) / img_area
-        if mask_ratio < 0.0012 or mask_ratio > 0.45:
+    fitted_lines: List[Tuple[float, float, float] | None] = []
+    for i in range(n):
+        p1 = np.array(pts[i], dtype=np.float64)
+        p2 = np.array(pts[(i + 1) % n], dtype=np.float64)
+        edge_vec = p2 - p1
+        edge_len = float(np.linalg.norm(edge_vec))
+        if edge_len < 10.0:
+            fitted_lines.append(None)
             continue
 
-        if k_size % 2 == 0:
-            k_size += 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
-        closed = cv2.morphologyEx(yellow_mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+        # Trim 12% from each corner end to avoid corner tick marks & Roman numerals
+        s_p1 = p1 + 0.12 * edge_vec
+        s_p2 = p2 - 0.12 * edge_vec
 
-        contours, _ = cv2.findContours(
-            closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-        results: List[DetectedCandidate] = []
-        for cnt in contours:
-            area = float(cv2.contourArea(cnt))
-            if area < img_area * 0.015 or area > img_area * 0.65:
-                continue
+        x_min = max(0, int(min(s_p1[0], s_p2[0]) - band_half))
+        x_max = min(w - 1, int(max(s_p1[0], s_p2[0]) + band_half))
+        y_min = max(0, int(min(s_p1[1], s_p2[1]) - band_half))
+        y_max = min(h - 1, int(max(s_p1[1], s_p2[1]) + band_half))
 
-            bx, by, bw, bh = cv2.boundingRect(cnt)
-            touches_edges = (
-                int(bx <= 2) + int(by <= 2) + int(bx + bw >= w - 2) + int(by + bh >= h - 2)
-            )
-            if touches_edges >= 3:
-                continue
-
-            # Fill interior and erode back by half-kernel so boundary sits flush on the line
-            filled = np.zeros((h, w), dtype=np.uint8)
-            cv2.drawContours(filled, [cnt], -1, 255, cv2.FILLED)
-            erode_k = max(3, k_size // 2 * 2 + 1)
-            eroded = cv2.erode(
-                filled,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_k, erode_k)),
-                iterations=1,
-            )
-            sub_cnts, _ = cv2.findContours(
-                eroded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-            )
-            if not sub_cnts:
-                continue
-            refined_cnt = max(sub_cnts, key=cv2.contourArea)
-            refined_area = float(cv2.contourArea(refined_cnt))
-            peri = float(cv2.arcLength(refined_cnt, True))
-            approx = cv2.approxPolyDP(refined_cnt, 0.007 * peri, True)
-            if len(approx) < 3:
-                continue
-            raw_pts = [(int(pt[0][0]), int(pt[0][1])) for pt in approx]
-            pts = _simplify_parcel_polygon(raw_pts, img_diag)
-            pts = _snap_polygon_to_straight_lines(pts, img_bgr)
-
-            border_band = np.zeros((h, w), dtype=np.uint8)
-            band_thick = max(5, int(round(min(h, w) * 0.015)))
-            cv2.drawContours(border_band, [refined_cnt], -1, 255, thickness=band_thick)
-            vivid_yellow = cv2.inRange(
-                hsv, np.array([15, max(75, int(median_s + 32)), 120]), np.array([42, 255, 255])
-            )
-            border_vivid_px = float(
-                np.count_nonzero(cv2.bitwise_and(vivid_yellow, border_band))
-            )
-            border_total_px = max(1.0, float(np.count_nonzero(border_band)))
-            border_vivid_ratio = border_vivid_px / border_total_px
-
-            interior_mask = cv2.erode(
-                filled,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band_thick, band_thick)),
-                iterations=1,
-            )
-            interior_total = max(1.0, float(np.count_nonzero(interior_mask)))
-            interior_yellow_ratio = (
-                float(np.count_nonzero(cv2.bitwise_and(yellow_mask, interior_mask)))
-                / interior_total
-            )
-            hollow_bonus = max(0.25, 1.15 - interior_yellow_ratio)
-            priority = (border_vivid_ratio * 100.0 + 5.0) * hollow_bonus * (
-                (refined_area / img_area) ** 0.25
-            )
-
-            results.append(
-                DetectedCandidate(
-                    index=len(results) + 1,
-                    object_type="land_parcel",
-                    confidence_score=round(min(0.99, 0.78 + border_vivid_ratio * 0.21), 5),
-                    pixel_points=pts,
-                    pixel_area=round(refined_area, 2),
-                    pixel_perimeter=round(peri, 2),
-                    priority_score=round(priority, 4),
-                )
-            )
-        if results:
-            results.sort(key=lambda c: c.priority_score, reverse=True)
-            return results
-
-    return []
-
-
-def _detect_closed_interior_parcels(img_bgr: np.ndarray) -> List[DetectedCandidate]:
-    """
-    Detect closed parcel interiors enclosed by dark ink / yellow boundary lines
-    on scanned cadastral maps (ignoring outer margins and image-border regions).
-    """
-    h, w = img_bgr.shape[:2]
-    img_area = float(h * w)
-    img_diag = float((h * h + w * w) ** 0.5)
-
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    median_s = float(np.median(hsv[:, :, 1]))
-
-    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-    adap = cv2.adaptiveThreshold(
-        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 17, 7
-    )
-    dark = (gray < 125).astype(np.uint8) * 255
-    lines = cv2.bitwise_or(adap, dark)
-
-    # Close small gaps in parcel boundary lines
-    close_k = max(3, int(round(min(h, w) * 0.006)))
-    if close_k % 2 == 0:
-        close_k += 1
-    lines_closed = cv2.morphologyEx(
-        lines,
-        cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_RECT, (close_k, close_k)),
-        iterations=1,
-    )
-
-    # Invert so enclosed parcel interiors become white blobs
-    interiors = cv2.bitwise_not(lines_closed)
-    # Remove tiny text specks inside parcels by opening lightly? No, keep interior clean via flood/contours
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
-        interiors, connectivity=4
-    )
-
-    vivid_yellow = cv2.inRange(
-        hsv, np.array([15, max(50, int(median_s + 22)), 110]), np.array([45, 255, 255])
-    )
-    # Thick dark ink mask (morphological open removes thin 1-2px neighbor lines)
-    very_dark = (gray < 95).astype(np.uint8) * 255
-    thick_open_k = max(3, int(round(min(h, w) * 0.005)))
-    thick_dark = cv2.morphologyEx(
-        very_dark,
-        cv2.MORPH_OPEN,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (thick_open_k, thick_open_k)),
-    )
-
-    results: List[DetectedCandidate] = []
-    for lbl in range(1, num_labels):
-        bx = int(stats[lbl, cv2.CC_STAT_LEFT])
-        by = int(stats[lbl, cv2.CC_STAT_TOP])
-        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-        comp_area = float(stats[lbl, cv2.CC_STAT_AREA])
-
-        # Skip regions touching the image border (background/margins)
-        if bx <= 1 or by <= 1 or (bx + bw) >= w - 1 or (by + bh) >= h - 1:
-            continue
-        if comp_area < img_area * 0.015 or comp_area > img_area * 0.45:
+        roi_b = boundary_mask[y_min : y_max + 1, x_min : x_max + 1]
+        ry, rx = np.nonzero(roi_b)
+        if len(rx) < 8:
+            fitted_lines.append(None)
             continue
 
-        comp_mask = (labels == lbl).astype(np.uint8) * 255
-        # Fill any text holes inside the parcel interior
-        cnts, _ = cv2.findContours(comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not cnts:
-            continue
-        cnt = max(cnts, key=cv2.contourArea)
-        area = float(cv2.contourArea(cnt))
-        if area < img_area * 0.015 or area > img_area * 0.45:
-            continue
+        gx = rx.astype(np.float64) + x_min
+        gy = ry.astype(np.float64) + y_min
 
-        peri = float(cv2.arcLength(cnt, True))
-        if peri <= 0:
-            continue
-        approx = cv2.approxPolyDP(cnt, 0.015 * peri, True)
-        if len(approx) < 3 or len(approx) > 16:
+        # Project onto trimmed edge segment to keep only pixels along this edge band
+        ux, uy = edge_vec[0] / edge_len, edge_vec[1] / edge_len
+        dx = gx - s_p1[0]
+        dy = gy - s_p1[1]
+        along = dx * ux + dy * uy
+        perp = np.abs(-dx * uy + dy * ux)
+        trimmed_len = edge_len * 0.76
+        keep = (along >= 0.0) & (along <= trimmed_len) & (perp <= band_half)
+        if np.count_nonzero(keep) < 8:
+            fitted_lines.append(None)
             continue
 
-        raw_pts = [(int(pt[0][0]), int(pt[0][1])) for pt in approx]
-        pts = _simplify_parcel_polygon(raw_pts, img_diag)
-        pts = _snap_polygon_to_straight_lines(pts, img_bgr)
-        if len(pts) < 3:
-            continue
+        sel_x = gx[keep]
+        sel_y = gy[keep]
+        sel_pts = np.column_stack([sel_x, sel_y])
+        weights = np.maximum(1.0, 255.0 - gray[sel_y.astype(int), sel_x.astype(int)])
+        fitted_lines.append(_fit_line_weighted_pca(sel_pts, weights))
 
-        # Score by yellow highlight + thick dark ink border + compactness/rectangularity
-        band = np.zeros((h, w), dtype=np.uint8)
-        band_thick = max(7, int(round(min(h, w) * 0.018)))
-        cv2.drawContours(band, [cnt], -1, 255, thickness=band_thick)
-        band_total = max(1.0, float(np.count_nonzero(band)))
-        yellow_border_ratio = float(np.count_nonzero(cv2.bitwise_and(vivid_yellow, band))) / band_total
-        thick_dark_ratio = float(np.count_nonzero(cv2.bitwise_and(thick_dark, band))) / band_total
-        compactness = (4.0 * np.pi * area) / (peri * peri)
-        priority = (
-            yellow_border_ratio * 220.0 + thick_dark_ratio * 260.0 + 12.0 * compactness
-        ) * ((area / img_area) ** 0.15)
-
-        results.append(
-            DetectedCandidate(
-                index=len(results) + 1,
-                object_type="land_parcel",
-                confidence_score=round(min(0.98, 0.78 + yellow_border_ratio * 0.4 + compactness * 0.1), 5),
-                pixel_points=pts,
-                pixel_area=round(area, 2),
-                pixel_perimeter=round(peri, 2),
-                priority_score=round(priority, 4),
-            )
-        )
-
-    results.sort(key=lambda c: c.priority_score, reverse=True)
-    return results
+    snapped: List[Tuple[int, int]] = []
+    for i in range(n):
+        l_prev = fitted_lines[(i - 1) % n]
+        l_curr = fitted_lines[i]
+        orig = pts[i]
+        if l_prev is not None and l_curr is not None:
+            inter = _intersect_lines(l_prev, l_curr)
+            if inter is not None:
+                ix, iy = inter
+                if (
+                    0 <= ix < w
+                    and 0 <= iy < h
+                    and ((ix - orig[0]) ** 2 + (iy - orig[1]) ** 2) ** 0.5 <= max_shift
+                ):
+                    snapped.append((int(round(ix)), int(round(iy))))
+                    continue
+        snapped.append(orig)
+    return snapped
 
 
-def _detect_thick_black_parcel(img_bgr: np.ndarray) -> List[DetectedCandidate]:
-    """
-    Detect parcel polygon drawn with a thick black border (without yellow
-    highlight) by morphologically removing thin neighbor lines/text first.
-    """
-    h, w = img_bgr.shape[:2]
-    img_area = float(h * w)
-    img_diag = float((h * h + w * w) ** 0.5)
-
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    dark = (gray < 100).astype(np.uint8) * 255
-
-    open_k = max(2, int(round(min(h, w) * 0.004)))
-    opened = cv2.morphologyEx(
-        dark,
-        cv2.MORPH_OPEN,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_k, open_k)),
-    )
-    close_k = max(5, int(round(min(h, w) * 0.012)))
-    if close_k % 2 == 0:
-        close_k += 1
-    closed = cv2.morphologyEx(
-        opened,
-        cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k)),
-        iterations=2,
-    )
-
-    contours, hierarchy = cv2.findContours(
-        closed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
-    )
-    if hierarchy is None:
-        return []
-
-    results: List[DetectedCandidate] = []
-    for i, cnt in enumerate(contours):
-        # Prefer outer boundary of closed thick loops (parent == -1) that have an inner hole (child != -1)
-        has_hole = hierarchy[0][i][2] != -1
-        is_outer = hierarchy[0][i][3] == -1
-        if not (is_outer and has_hole):
-            continue
-
-        area = float(cv2.contourArea(cnt))
-        if area < img_area * 0.02 or area > img_area * 0.90:
-            continue
-
-        peri = float(cv2.arcLength(cnt, True))
-        approx = cv2.approxPolyDP(cnt, 0.014 * peri, True)
-        if len(approx) < 3:
-            continue
-        raw_pts = [(int(pt[0][0]), int(pt[0][1])) for pt in approx]
-        pts = _simplify_parcel_polygon(raw_pts, img_diag)
-        pts = _snap_polygon_to_straight_lines(pts, img_bgr)
-
-        results.append(
-            DetectedCandidate(
-                index=len(results) + 1,
-                object_type="land_parcel",
-                confidence_score=0.92,
-                pixel_points=pts,
-                pixel_area=round(area, 2),
-                pixel_perimeter=round(peri, 2),
-                priority_score=round(160.0 + (area / img_area) * 80.0, 4),
-            )
-        )
-
-    results.sort(key=lambda c: c.priority_score, reverse=True)
-    return results
-
-
-def _auto_enhance_for_detection(img_bgr: np.ndarray) -> np.ndarray:
-    """
-    Automatically brighten dark scans and boost local contrast (LAB CLAHE)
-    BEFORE polygon detection so faint/unclear map lines become crisp.
-    """
-    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
-    l_chan, a_chan, b_chan = cv2.split(lab)
-    mean_l = float(np.mean(l_chan))
-
+def _auto_enhance_for_detection(rgb: np.ndarray) -> np.ndarray:
+    """Brighten dark scans using gamma + percentile stretch before detection."""
+    gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    mean_l = float(np.mean(gray))
     if mean_l >= 115:
-        return img_bgr
+        return rgb
 
-    clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(8, 8))
-    l_eq = clahe.apply(l_chan)
-
-    if mean_l < 135:
-        gamma = max(0.55, min(0.85, mean_l / 165.0))
-        lut = np.array(
-            [((i / 255.0) ** gamma) * 255.0 for i in range(256)], dtype=np.uint8
-        )
-        l_eq = cv2.LUT(l_eq, lut)
-
-    enhanced = cv2.cvtColor(cv2.merge([l_eq, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
-    if mean_l < 135:
-        hsv = cv2.cvtColor(enhanced, cv2.COLOR_BGR2HSV).astype(np.float32)
-        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.18, 0, 255)
-        enhanced = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+    p2, p98 = np.percentile(gray, (2, 98))
+    scale = 255.0 / max(1.0, float(p98 - p2))
+    stretched = np.clip((rgb.astype(np.float32) - float(p2)) * scale, 0, 255)
+    gamma = max(0.55, min(0.85, mean_l / 165.0))
+    enhanced = np.clip(((stretched / 255.0) ** gamma) * 255.0, 0, 255).astype(np.uint8)
     return enhanced
 
 
-def _detect_polygons_internal(img_bgr: np.ndarray) -> Tuple[List[DetectedCandidate], bytes]:
-    """Internal polygon detection returning candidates and annotated overlay PNG."""
-    img_bgr = _auto_enhance_for_detection(img_bgr)
-    h, w = img_bgr.shape[:2]
+def _build_candidate(
+    mask: np.ndarray,
+    gray: np.ndarray,
+    yellow_mask: np.ndarray,
+    thick_dark: np.ndarray,
+    img_area: float,
+    img_diag: float,
+    eps_ratio: float = 0.012,
+    base_bonus: float = 0.0,
+) -> DetectedCandidate | None:
+    """Extract, simplify, snap, and score a single parcel mask."""
+    raw_boundary = _trace_outer_boundary(mask)
+    if len(raw_boundary) < 12:
+        return None
+
+    poly_raw = Polygon(raw_boundary)
+    area = float(poly_raw.area)
+    peri = float(poly_raw.length)
+    if area < img_area * 0.015 or area > img_area * 0.75 or peri <= 0:
+        return None
+
+    simplified_dp = _douglas_peucker(raw_boundary, max(3.5, peri * eps_ratio))
+    if len(simplified_dp) < 3:
+        return None
+
+    pts = _simplify_parcel_polygon(simplified_dp, img_diag)
+    pts = _snap_polygon_to_straight_lines(pts, gray, yellow_mask)
+    if len(pts) < 3:
+        return None
+
+    poly_final = Polygon(pts)
+    if not poly_final.is_valid or poly_final.area < img_area * 0.015:
+        return None
+
+    h, w = gray.shape
+    band_r = max(3, int(round(min(h, w) * 0.009)))
+    dil = ndimage.binary_dilation(mask, structure=_disk_kernel(band_r))
+    ero = ndimage.binary_erosion(mask, structure=_disk_kernel(band_r))
+    band = dil & ~ero
+    band_px = max(1.0, float(np.count_nonzero(band)))
+
+    yellow_ratio = float(np.count_nonzero(yellow_mask & band)) / band_px
+    thick_ratio = float(np.count_nonzero(thick_dark & band)) / band_px
+    compactness = (4.0 * np.pi * float(poly_final.area)) / max(1.0, float(poly_final.length) ** 2)
+
+    priority = (
+        base_bonus
+        + yellow_ratio * 240.0
+        + thick_ratio * 280.0
+        + 12.0 * compactness
+    ) * ((float(poly_final.area) / img_area) ** 0.18)
+
+    conf = min(0.99, 0.78 + max(yellow_ratio, thick_ratio) * 0.21)
+    return DetectedCandidate(
+        index=1,
+        object_type="land_parcel",
+        confidence_score=round(conf, 5),
+        pixel_points=pts,
+        pixel_area=round(float(poly_final.area), 2),
+        pixel_perimeter=round(float(poly_final.length), 2),
+        priority_score=round(priority, 4),
+    )
+
+
+def _detect_yellow_parcels(
+    rgb: np.ndarray, gray: np.ndarray, hsv: Tuple[np.ndarray, np.ndarray, np.ndarray], thick_dark: np.ndarray
+) -> List[DetectedCandidate]:
+    """Detect yellow-highlighted parcel loops using paper-relative saturation."""
+    h, w = gray.shape
     img_area = float(h * w)
+    img_diag = float((h * h + w * w) ** 0.5)
+    hue, sat, val = hsv
+    median_s = float(np.median(sat))
 
-    # 1. Prefer yellow-black boundary detection first
-    candidates = _detect_yellow_black_parcel(img_bgr)
+    results: List[DetectedCandidate] = []
+    for s_off, v_min, r_ratio in ((28, 110, 0.006), (18, 120, 0.011)):
+        s_min = max(42, int(median_s + s_off))
+        if s_min >= 240:
+            continue
+        ymask = (hue >= 15) & (hue <= 45) & (sat >= s_min) & (val >= v_min)
+        ratio = float(np.count_nonzero(ymask)) / img_area
+        if ratio < 0.0012 or ratio > 0.45:
+            continue
 
-    # 2. Always check thick black border parcels (e.g. parcel 05709 with thick black outline)
-    thick_candidates = _detect_thick_black_parcel(img_bgr)
-    if thick_candidates:
-        candidates.extend(thick_candidates)
+        k_rad = max(2, int(round(min(h, w) * r_ratio)))
+        closed = ndimage.binary_closing(ymask, structure=_disk_kernel(k_rad), iterations=2)
+        filled = ndimage.binary_fill_holes(closed)
+        eroded = ndimage.binary_erosion(filled, structure=_disk_kernel(max(1, k_rad // 2)))
 
-    # 3. Also check closed interior parcels (thin/medium borders + yellow/dark highlight)
-    interior_candidates = _detect_closed_interior_parcels(img_bgr)
-    if interior_candidates:
-        candidates.extend(interior_candidates)
+        labels, n_comp = ndimage.label(eroded)
+        for lbl in range(1, n_comp + 1):
+            comp = labels == lbl
+            ys, xs = np.nonzero(comp)
+            if len(xs) < img_area * 0.015:
+                continue
+            bx, by, bx2, by2 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+            touches = int(bx <= 2) + int(by <= 2) + int(bx2 >= w - 3) + int(by2 >= h - 3)
+            if touches >= 3:
+                continue
+            cand = _build_candidate(comp, gray, ymask, thick_dark, img_area, img_diag, eps_ratio=0.009, base_bonus=25.0)
+            if cand is not None:
+                results.append(cand)
+        if results:
+            break
+    return results
 
-    # 3. Final fallback: general adaptive threshold
-    if not candidates:
-        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-        thresh = cv2.adaptiveThreshold(
-            blurred,
-            255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY_INV,
-            15,
-            4,
+
+def _detect_thick_dark_parcels(
+    gray: np.ndarray, yellow_mask: np.ndarray, thick_dark: np.ndarray
+) -> List[DetectedCandidate]:
+    """Detect parcels enclosed by thick dark ink borders (e.g. parcel 05709)."""
+    h, w = gray.shape
+    img_area = float(h * w)
+    img_diag = float((h * h + w * w) ** 0.5)
+
+    close_rad = max(2, int(round(min(h, w) * 0.007)))
+    closed = ndimage.binary_closing(thick_dark, structure=_disk_kernel(close_rad), iterations=2)
+    filled = ndimage.binary_fill_holes(closed)
+    hollow = filled & ~closed
+
+    labels, n_comp = ndimage.label(hollow)
+    results: List[DetectedCandidate] = []
+    for lbl in range(1, n_comp + 1):
+        comp = labels == lbl
+        comp_area = float(np.count_nonzero(comp))
+        if comp_area < img_area * 0.015 or comp_area > img_area * 0.70:
+            continue
+        # Fill tiny internal text holes inside the parcel interior
+        comp_solid = ndimage.binary_fill_holes(comp)
+        cand = _build_candidate(
+            comp_solid, gray, yellow_mask, thick_dark, img_area, img_diag, eps_ratio=0.014, base_bonus=120.0
         )
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-        closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=2)
-        contours, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        if cand is not None:
+            results.append(cand)
+    return results
 
-        for cnt in contours:
-            area = float(cv2.contourArea(cnt))
-            if area < img_area * 0.01 or area > img_area * 0.92:
-                continue
-            peri = float(cv2.arcLength(cnt, True))
-            approx = cv2.approxPolyDP(cnt, 0.01 * peri, True)
-            if len(approx) < 3:
-                continue
-            pts = [(int(pt[0][0]), int(pt[0][1])) for pt in approx]
-            rectangularity = min(0.98, max(0.70, 0.78 + 0.18 * (4.0 / max(4, len(pts)))))
-            candidates.append(
-                DetectedCandidate(
-                    index=len(candidates) + 1,
-                    object_type="land_parcel",
-                    confidence_score=round(rectangularity, 5),
-                    pixel_points=pts,
-                    pixel_area=round(area, 2),
-                    pixel_perimeter=round(peri, 2),
-                )
-            )
+
+def _detect_closed_interior_parcels(
+    gray: np.ndarray, yellow_mask: np.ndarray, thick_dark: np.ndarray
+) -> List[DetectedCandidate]:
+    """Fallback: detect closed interior parcels on maps with thinner boundary lines."""
+    h, w = gray.shape
+    img_area = float(h * w)
+    img_diag = float((h * h + w * w) ** 0.5)
+
+    local_mean = ndimage.uniform_filter(gray.astype(np.float32), size=17)
+    lines = (gray < (local_mean - 7.0)) | (gray < 125)
+    closed_lines = ndimage.binary_closing(lines, structure=np.ones((3, 3), dtype=bool), iterations=1)
+    interiors = ~closed_lines
+
+    labels, n_comp = ndimage.label(interiors)
+    results: List[DetectedCandidate] = []
+    for lbl in range(1, n_comp + 1):
+        comp = labels == lbl
+        comp_area = float(np.count_nonzero(comp))
+        if comp_area < img_area * 0.015 or comp_area > img_area * 0.45:
+            continue
+        ys, xs = np.nonzero(comp)
+        if xs.min() <= 1 or ys.min() <= 1 or xs.max() >= w - 2 or ys.max() >= h - 2:
+            continue
+        comp_solid = ndimage.binary_fill_holes(comp)
+        cand = _build_candidate(
+            comp_solid, gray, yellow_mask, thick_dark, img_area, img_diag, eps_ratio=0.015, base_bonus=0.0
+        )
+        if cand is not None:
+            results.append(cand)
+    return results
+
+
+def _detect_polygons_internal(rgb: np.ndarray) -> Tuple[List[DetectedCandidate], bytes]:
+    """Internal polygon detection using pure NumPy + SciPy + Pillow + Shapely."""
+    rgb = _auto_enhance_for_detection(rgb)
+    gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    hue, sat, val = _rgb_to_hsv_np(rgb)
+    median_s = float(np.median(sat))
+    yellow_mask = (hue >= 15) & (hue <= 45) & (sat >= max(45, int(median_s + 22))) & (val >= 110)
+
+    h, w = gray.shape
+    very_dark = gray < 100
+    thick_rad = max(2, int(round(min(h, w) * 0.004)))
+    thick_dark = ndimage.binary_opening(very_dark, structure=_disk_kernel(thick_rad))
+
+    candidates: List[DetectedCandidate] = []
+    candidates.extend(_detect_yellow_parcels(rgb, gray, (hue, sat, val), thick_dark))
+    candidates.extend(_detect_thick_dark_parcels(gray, yellow_mask, thick_dark))
+    if not candidates:
+        candidates.extend(_detect_closed_interior_parcels(gray, yellow_mask, thick_dark))
 
     candidates.sort(key=lambda c: (c.priority_score, c.pixel_area), reverse=True)
-    candidates = candidates[:1]
+    candidates = candidates[:1]  # 1 map = 1 best parcel polygon
     for i, c in enumerate(candidates, start=1):
         c.index = i
 
-    overlay = img_bgr.copy()
+    overlay_img = Image.fromarray(rgb.copy())
+    draw = ImageDraw.Draw(overlay_img)
     for c in candidates:
-        poly_np = np.array(c.pixel_points, dtype=np.int32)
-        # Draw crisp blue outline (#2563eb -> BGR 235, 99, 37)
-        cv2.polylines(overlay, [poly_np], True, (235, 99, 37), 6)
-        for px, py in c.pixel_points:
-            cv2.circle(overlay, (px, py), 8, (235, 99, 37), -1)
+        pts = c.pixel_points
+        if len(pts) >= 3:
+            draw.polygon(pts, outline=(37, 99, 235), width=5)
+            for px, py in pts:
+                draw.ellipse((px - 7, py - 7, px + 7, py + 7), fill=(37, 99, 235))
 
-    ok, out_buf = cv2.imencode(".png", overlay)
-    if not ok:
-        raise ValueError("Gagal membuat gambar overlay.")
-    return candidates, out_buf.tobytes()
+    out_buf = io.BytesIO()
+    overlay_img.save(out_buf, format="PNG")
+    return candidates, out_buf.getvalue()
 
 
-def detect_land_parcels(png_bytes: bytes) -> Tuple[List[DetectedCandidate], bytes]:
-    """Detect closed land-parcel polygons and render black-outline overlay PNG."""
-    arr = np.frombuffer(png_bytes, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is None:
-        raise ValueError("Gambar tidak valid untuk deteksi poligon.")
-    return _detect_polygons_internal(img)
+def detect_land_parcels(image_bytes: bytes) -> Tuple[List[DetectedCandidate], bytes]:
+    """Detect parcel boundaries from normalized image bytes."""
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    rgb = np.asarray(img, dtype=np.uint8)
+    return _detect_polygons_internal(rgb)
 
 
 def pixel_polygon_to_wgs84_geojson(
     pixel_points: List[Tuple[int, int]],
-    img_width: int,
-    img_height: int,
-    origin_lon: float = 106.8260,
-    origin_lat: float = -6.1750,
+    image_width: int,
+    image_height: int,
     meters_per_pixel: float = 0.25,
+    origin_lon: float = 113.2394,
+    origin_lat: float = -7.1872,
 ) -> dict:
-    """
-    Convert pixel polygon coordinates into a valid closed WGS84 GeoJSON Polygon
-    using an approximate local scale (can be recalibrated in Kalibrasi & CRS).
-    """
+    """Convert pixel polygon vertices into a closed GeoJSON Polygon near Sampang."""
+    if not pixel_points:
+        return {"type": "Polygon", "coordinates": [[]]}
+
     deg_per_meter_lat = 1.0 / 111320.0
     deg_per_meter_lon = 1.0 / (111320.0 * abs(np.cos(np.radians(origin_lat))))
 
     ring = []
     for px, py in pixel_points:
-        lon = origin_lon + (px * meters_per_pixel) * deg_per_meter_lon
-        lat = origin_lat - (py * meters_per_pixel) * deg_per_meter_lat
-        ring.append([round(float(lon), 7), round(float(lat), 7)])
+        dx_m = (float(px) - image_width / 2.0) * meters_per_pixel
+        dy_m = (image_height / 2.0 - float(py)) * meters_per_pixel
+        lon = origin_lon + dx_m * deg_per_meter_lon
+        lat = origin_lat + dy_m * deg_per_meter_lat
+        ring.append([round(lon, 7), round(lat, 7)])
+
     if ring[0] != ring[-1]:
         ring.append(ring[0])
 
