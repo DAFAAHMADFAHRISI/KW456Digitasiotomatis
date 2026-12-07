@@ -388,10 +388,41 @@ def _build_candidate(
     thick_ratio = float(np.count_nonzero(thick_dark & band)) / band_px
     compactness = (4.0 * np.pi * float(poly_final.area)) / max(1.0, float(poly_final.length) ** 2)
 
+    # Measure per-edge darkness/thickness so a parcel with ALL thick edges (e.g. 05709)
+    # beats a neighbor sharing only 1 thick edge (e.g. 05710).
+    edge_scores: List[float] = []
+    dark_ink = (gray < 120) | yellow_mask
+    edge_half = max(3, int(round(min(h, w) * 0.009)))
+    for i in range(len(pts)):
+        p1 = np.array(pts[i], dtype=np.float64)
+        p2 = np.array(pts[(i + 1) % len(pts)], dtype=np.float64)
+        ev = p2 - p1
+        elen = float(np.linalg.norm(ev))
+        if elen < 6.0:
+            continue
+        samples = max(8, int(elen / 3.0))
+        hits = 0
+        for s_i in range(1, samples):
+            t = s_i / float(samples)
+            sx = int(round(p1[0] + t * ev[0]))
+            sy = int(round(p1[1] + t * ev[1]))
+            x0, x1 = max(0, sx - edge_half), min(w, sx + edge_half + 1)
+            y0, y1 = max(0, sy - edge_half), min(h, sy + edge_half + 1)
+            if np.any(thick_dark[y0:y1, x0:x1]) or np.any(yellow_mask[y0:y1, x0:x1]):
+                hits += 1
+            elif np.mean(dark_ink[y0:y1, x0:x1]) > 0.22:
+                hits += 0.4
+        edge_scores.append(hits / max(1, samples - 1))
+
+    min_edge_score = min(edge_scores) if edge_scores else 0.0
+    mean_edge_score = float(np.mean(edge_scores)) if edge_scores else 0.0
+
     priority = (
         base_bonus
         + yellow_ratio * 240.0
         + thick_ratio * 280.0
+        + mean_edge_score * 160.0
+        + min_edge_score * 220.0
         + 12.0 * compactness
     ) * ((float(poly_final.area) / img_area) ** 0.18)
 
@@ -470,10 +501,12 @@ def _detect_thick_dark_parcels(
         comp_area = float(np.count_nonzero(comp))
         if comp_area < img_area * 0.015 or comp_area > img_area * 0.70:
             continue
-        # Fill tiny internal text holes inside the parcel interior
+        # Fill internal text holes & smooth inward text dents (e.g. "14,50", "11,00" touching border)
         comp_solid = ndimage.binary_fill_holes(comp)
+        smooth_rad = max(6, int(round(min(h, w) * 0.030)))
+        comp_solid = ndimage.binary_closing(comp_solid, structure=_disk_kernel(smooth_rad))
         cand = _build_candidate(
-            comp_solid, gray, yellow_mask, thick_dark, img_area, img_diag, eps_ratio=0.014, base_bonus=120.0
+            comp_solid, gray, yellow_mask, thick_dark, img_area, img_diag, eps_ratio=0.025, base_bonus=120.0
         )
         if cand is not None:
             results.append(cand)
@@ -521,9 +554,14 @@ def _detect_polygons_internal(rgb: np.ndarray) -> Tuple[List[DetectedCandidate],
     yellow_mask = (hue >= 15) & (hue <= 45) & (sat >= max(45, int(median_s + 22))) & (val >= 110)
 
     h, w = gray.shape
-    very_dark = gray < 100
-    thick_rad = max(2, int(round(min(h, w) * 0.004)))
-    thick_dark = ndimage.binary_opening(very_dark, structure=_disk_kernel(thick_rad))
+    very_dark = gray < 105
+    if min(h, w) < 600:
+        thick_struct = np.ones((2, 2), dtype=bool)
+    elif min(h, w) < 1100:
+        thick_struct = _disk_kernel(1)
+    else:
+        thick_struct = _disk_kernel(2)
+    thick_dark = ndimage.binary_opening(very_dark, structure=thick_struct)
 
     candidates: List[DetectedCandidate] = []
     candidates.extend(_detect_yellow_parcels(rgb, gray, (hue, sat, val), thick_dark))
