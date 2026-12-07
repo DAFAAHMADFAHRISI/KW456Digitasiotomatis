@@ -806,11 +806,13 @@ export async function detectImageInBrowser(
     }
     if (yCount < imgArea * 0.0012 || yCount > imgArea * 0.45) continue;
 
-    const dilatedYellow = dilateMask(yMask, w, h, rad);
-    const filledInteriors = fillClosedLoops(dilatedYellow, w, h);
+    // 2-iteration closing (matching Python iterations=2) so small gaps in yellow border seal cleanly
+    const closedYellow = dilateMask(dilateMask(yMask, w, h, rad), w, h, rad);
+    const filledInteriors = fillClosedLoops(closedYellow, w, h);
+    const targetYellow = dilateMask(filledInteriors, w, h, Math.max(1, rad));
     const visited = new Uint8Array(imgArea);
     for (let start = 0; start < imgArea; start++) {
-      if (!filledInteriors[start] || visited[start]) continue;
+      if (!targetYellow[start] || visited[start]) continue;
       const queue = [start];
       visited[start] = 1;
       const compPixels: number[] = [];
@@ -825,7 +827,7 @@ export async function detectImageInBrowser(
         if (y < minY) minY = y;
         if (y > maxY) maxY = y;
         for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
-          if (n >= 0 && n < imgArea && filledInteriors[n] && !visited[n]) {
+          if (n >= 0 && n < imgArea && targetYellow[n] && !visited[n]) {
             if (Math.abs((n % w) - x) <= 1) {
               visited[n] = 1;
               queue.push(n);
@@ -936,6 +938,68 @@ export async function detectImageInBrowser(
       area: polyArea / (scale * scale),
       score,
     });
+  }
+
+  // 3. Fallback: closed interior regions from dark/yellow lines combined
+  if (allCandidates.length === 0) {
+    const combinedLines = dilateMask(boundaryMask, w, h, 2);
+    const filledAll = fillClosedLoops(combinedLines, w, h);
+    const visitedF = new Uint8Array(imgArea);
+    for (let start = 0; start < imgArea; start++) {
+      if (!filledAll[start] || visitedF[start]) continue;
+      const queue = [start];
+      visitedF[start] = 1;
+      const compPixels: number[] = [];
+      let minX = w, minY = h, maxX = 0, maxY = 0;
+      for (let q = 0; q < queue.length; q++) {
+        const idx = queue[q];
+        compPixels.push(idx);
+        const x = idx % w;
+        const y = (idx - x) / w;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
+          if (n >= 0 && n < imgArea && filledAll[n] && !visitedF[n]) {
+            if (Math.abs((n % w) - x) <= 1) {
+              visitedF[n] = 1;
+              queue.push(n);
+            }
+          }
+        }
+      }
+      const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
+      if (bboxArea < imgArea * 0.015 || bboxArea > imgArea * 0.65) continue;
+      if (minX <= 2 || minY <= 2 || maxX >= w - 3 || maxY >= h - 3) continue;
+
+      const compMask = new Uint8Array(imgArea);
+      for (const p of compPixels) compMask[p] = 1;
+      const rawBoundary = traceOuterBoundary(compMask, w, h);
+      if (rawBoundary.length < 12) continue;
+      const peri = polygonPerimeter(rawBoundary);
+      const rawSimplified = douglasPeucker(rawBoundary, Math.max(4, peri * 0.015));
+      if (rawSimplified.length < 3) continue;
+      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.025, 12);
+      const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
+      const polyArea = polygonArea(snapped);
+      if (polyArea < imgArea * 0.015) continue;
+
+      const { minEdge, meanEdge } = scorePerEdgeThickness(
+        snapped,
+        thickDark,
+        darkInk,
+        yellowMaskGlobal,
+        w,
+        h
+      );
+      const score = (meanEdge * 180 + minEdge * 220) * Math.pow(polyArea / imgArea, 0.18);
+      allCandidates.push({
+        pts: snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]),
+        area: polyArea / (scale * scale),
+        score,
+      });
+    }
   }
 
   allCandidates.sort((a, b) => b.score - a.score);
