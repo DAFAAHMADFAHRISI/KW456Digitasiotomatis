@@ -814,10 +814,10 @@ export async function detectImageInBrowser(
 
   const allCandidates: { pts: [number, number][]; area: number; score: number }[] = [];
 
-  // 1. Paper-relative yellow border detection
+  // 1. Paper-relative yellow border detection (matching Python _detect_yellow_parcels)
   const stages: [number, number, number][] = [
-    [Math.max(40, medianS + 25), 110, Math.max(3, Math.round(Math.min(w, h) * 0.008))],
-    [Math.max(24, medianS + 14), 115, Math.max(5, Math.round(Math.min(w, h) * 0.014))],
+    [Math.max(42, medianS + 28), 110, Math.max(2, Math.round(Math.min(w, h) * 0.006))],
+    [Math.max(32, medianS + 18), 120, Math.max(3, Math.round(Math.min(w, h) * 0.011))],
   ];
   for (const [sMin, vMin, rad] of stages) {
     if (sMin >= 240) continue;
@@ -829,12 +829,12 @@ export async function detectImageInBrowser(
         yCount++;
       }
     }
-    if (yCount < imgArea * 0.0008 || yCount > imgArea * 0.45) continue;
+    if (yCount < imgArea * 0.0012 || yCount > imgArea * 0.45) continue;
 
-    // Seal dashed/gapped yellow borders by dilating 2*rad, filling loops, then dilating back
-    const closedYellow = dilateMask(dilateMask(yMask, w, h, rad), w, h, rad);
+    // True morphological closing (dilate then erode) so nearby "jalan" lines are NOT bridged
+    const closedYellow = erodeMask(dilateMask(yMask, w, h, rad), w, h, rad);
     const filledInteriors = fillClosedLoops(closedYellow, w, h);
-    const targetYellow = dilateMask(filledInteriors, w, h, Math.max(1, rad));
+    const targetYellow = erodeMask(filledInteriors, w, h, Math.max(1, Math.floor(rad / 2)));
     const visited = new Uint8Array(imgArea);
     for (let start = 0; start < imgArea; start++) {
       if (!targetYellow[start] || visited[start]) continue;
@@ -929,7 +929,7 @@ export async function detectImageInBrowser(
           0.025,
           12
         );
-        const snapped = snapPolygonToLines(simp, boundaryMask, w, h);
+        const snapped = snapPolygonToLines(simp, yMask, w, h);
         const polyArea = polygonArea(snapped);
         if (polyArea >= imgArea * 0.015) {
           allCandidates.push({
