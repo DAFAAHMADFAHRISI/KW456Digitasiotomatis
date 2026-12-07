@@ -847,7 +847,11 @@ export async function detectImageInBrowser(
   const closeRad = Math.max(1, Math.round(Math.min(w, h) * 0.005));
   const sealedThick = dilateMask(thickDark, w, h, closeRad);
   const filledThick = fillClosedLoops(sealedThick, w, h);
-  const smoothRad = Math.max(5, Math.round(Math.min(w, h) * 0.025));
+  const smoothRad = Math.max(6, Math.round(Math.min(w, h) * 0.030));
+  const thickOrYellow = new Uint8Array(imgArea);
+  for (let i = 0; i < imgArea; i++) {
+    if (thickDark[i] || yellowMaskGlobal[i]) thickOrYellow[i] = 1;
+  }
 
   const visitedT = new Uint8Array(imgArea);
   for (let start = 0; start < imgArea; start++) {
@@ -884,11 +888,11 @@ export async function detectImageInBrowser(
     if (rawBoundary.length < 12) continue;
 
     const peri = polygonPerimeter(rawBoundary);
-    const rawSimplified = douglasPeucker(rawBoundary, Math.max(5, peri * 0.025));
+    const rawSimplified = douglasPeucker(rawBoundary, Math.max(6, peri * 0.025));
     if (rawSimplified.length < 3) continue;
 
     const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.048, 20);
-    const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
+    const snapped = snapPolygonToLines(simplified, thickOrYellow, w, h);
     const polyArea = polygonArea(snapped);
     if (polyArea < imgArea * 0.015) continue;
 
