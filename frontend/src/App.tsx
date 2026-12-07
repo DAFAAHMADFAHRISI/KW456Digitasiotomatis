@@ -642,6 +642,79 @@ export function App() {
                 </section>
 
                 <section className="card">
+                  <h2 className="section-heading">Pratinjau Sebelum Ekspor</h2>
+                  <p className="caption-text" style={{ marginTop: 0, marginBottom: 12 }}>
+                    Tampilan bentuk garis poligon berlatar transparan yang akan diekspor ke GeoJSON / Shapefile / GeoPackage / DXF.
+                  </p>
+                  <div className="export-preview-pane" style={{ minHeight: 280 }}>
+                    {(() => {
+                      const pts = activeCandidate.pixel_points;
+                      const xs = pts.map((p) => p[0]);
+                      const ys = pts.map((p) => p[1]);
+                      const minX = Math.min(...xs);
+                      const maxX = Math.max(...xs);
+                      const minY = Math.min(...ys);
+                      const maxY = Math.max(...ys);
+                      const w = 720;
+                      const h = 280;
+                      const pad = 32;
+                      const dx = Math.max(1, maxX - minX);
+                      const dy = Math.max(1, maxY - minY);
+                      const scale = Math.min((w - pad * 2) / dx, (h - pad * 2) / dy);
+                      const ox = (w - dx * scale) / 2;
+                      const oy = (h - dy * scale) / 2;
+                      const proj = pts.map(([x, y]) => [
+                        ox + (x - minX) * scale,
+                        oy + (y - minY) * scale,
+                      ]);
+                      const attrLines = [
+                        attributes.nama_pemilik && `Pemilik: ${attributes.nama_pemilik}`,
+                        attributes.no_hak && `No. Hak: ${attributes.no_hak}`,
+                        attributes.nib && `NIB: ${attributes.nib}`,
+                        attributes.desa && `Desa: ${attributes.desa}`,
+                        attributes.kecamatan && `Kec: ${attributes.kecamatan}`,
+                        attributes.keterangan && `Ket: ${attributes.keterangan}`,
+                      ].filter(Boolean) as string[];
+                      return (
+                        <svg
+                          viewBox={`0 0 ${w} ${h}`}
+                          style={{ width: "100%", height: 280 }}
+                          preserveAspectRatio="xMidYMid meet"
+                          aria-label="Pratinjau Poligon Sebelum Ekspor"
+                        >
+                          <polygon
+                            points={proj.map(([x, y]) => `${x},${y}`).join(" ")}
+                            fill="none"
+                            stroke="#2563eb"
+                            strokeWidth="2.8"
+                            strokeLinejoin="round"
+                          />
+                          {proj.map(([x, y], idx) => (
+                            <circle key={idx} cx={x} cy={y} r="4" fill="#2563eb" />
+                          ))}
+                          {attrLines.length > 0 && (
+                            <text
+                              x={w / 2}
+                              y={h / 2 - (attrLines.length - 1) * 8}
+                              textAnchor="middle"
+                              fontSize="12"
+                              fill="#334155"
+                              fontWeight="600"
+                            >
+                              {attrLines.map((line, i) => (
+                                <tspan key={i} x={w / 2} dy={i === 0 ? 0 : 16}>
+                                  {line}
+                                </tspan>
+                              ))}
+                            </text>
+                          )}
+                        </svg>
+                      );
+                    })()}
+                  </div>
+                </section>
+
+                <section className="card">
                   <h2 className="section-heading-lg">Ekspor</h2>
 
                   <div className="field-block" style={{ maxWidth: 460 }}>
