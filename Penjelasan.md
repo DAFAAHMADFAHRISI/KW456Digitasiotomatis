@@ -86,4 +86,3 @@ Buka browser ke: **`http://127.0.0.1:8501`** (atau gunakan port `8000` jika tida
   cd frontend
   npm run dev
   ```
-  Buka browser ke **`http://127.0.0.1:5173`**.

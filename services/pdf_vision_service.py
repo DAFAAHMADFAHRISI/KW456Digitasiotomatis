@@ -7,6 +7,7 @@ from typing import List, Tuple
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage
+from scipy.spatial import ConvexHull
 from shapely.geometry import Polygon
 
 
@@ -476,6 +477,40 @@ def _detect_yellow_parcels(
             cand = _build_candidate(comp, gray, ymask, thick_dark, img_area, img_diag, eps_ratio=0.009, base_bonus=25.0)
             if cand is not None:
                 results.append(cand)
+        if not results:
+            # If yellow border has a gap (e.g. dashed 4th edge), close it via ConvexHull of the yellow component
+            c_labels, c_n = ndimage.label(closed)
+            for c_lbl in range(1, c_n + 1):
+                c_comp = c_labels == c_lbl
+                ys, xs = np.nonzero(c_comp)
+                if len(xs) < 20:
+                    continue
+                bx, by, bx2, by2 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+                bbox_area = float((bx2 - bx + 1) * (by2 - by + 1))
+                if bbox_area < img_area * 0.02 or bbox_area > img_area * 0.75:
+                    continue
+                pts_xy = np.column_stack([xs, ys])
+                try:
+                    hull = ConvexHull(pts_xy)
+                except Exception:
+                    continue
+                hpts = [(int(pts_xy[i, 0]), int(pts_xy[i, 1])) for i in hull.vertices]
+                simp = _simplify_parcel_polygon(_douglas_peucker(hpts, max(6.0, img_diag * 0.015)), img_diag)
+                snapped = _snap_polygon_to_straight_lines(simp, gray, ymask)
+                if len(snapped) >= 3:
+                    poly_h = Polygon(snapped)
+                    if poly_h.is_valid and poly_h.area >= img_area * 0.015:
+                        results.append(
+                            DetectedCandidate(
+                                index=len(results) + 1,
+                                object_type="land_parcel",
+                                confidence_score=0.92,
+                                pixel_points=snapped,
+                                pixel_area=round(float(poly_h.area), 2),
+                                pixel_perimeter=round(float(poly_h.length), 2),
+                                priority_score=round(180.0 * ((float(poly_h.area) / img_area) ** 0.18), 4),
+                            )
+                        )
         if results:
             break
     return results
