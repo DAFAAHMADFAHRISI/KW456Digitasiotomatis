@@ -801,7 +801,7 @@ body {
 .svg-viewport {
   width: 100%;
   max-height: 70vh;
-  overflow: auto;
+  overflow: hidden;
   border-radius: 6px;
   background: #f8fafc;
 }
@@ -816,6 +816,8 @@ body {
   width: 100%;
   height: auto;
   user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
 }
 
 .stage-svg {
