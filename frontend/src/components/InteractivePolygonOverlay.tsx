@@ -7,8 +7,9 @@ import {
   type SyntheticEvent,
 } from "react";
 import type { DetectedObjectItem } from "../types/geospatial";
+import { detectParcelFromClick } from "../utils/clientVision";
 
-type EditMode = "move" | "add" | "delete" | "draw" | "view";
+type EditMode = "move" | "add" | "delete" | "pick" | "draw" | "view";
 
 interface InteractivePolygonOverlayProps {
   imageUrl: string;
@@ -21,6 +22,7 @@ interface InteractivePolygonOverlayProps {
   points: [number, number][];
   initialPoints: [number, number][];
   onChangePoints: (nextPoints: [number, number][]) => void;
+  onAddPolygon: (pts: [number, number][]) => void;
   onDeletePolygon: () => void;
   onNextStep: () => void;
 }
@@ -112,6 +114,7 @@ export function InteractivePolygonOverlay({
   points,
   initialPoints,
   onChangePoints,
+  onAddPolygon,
   onDeletePolygon,
   onNextStep,
 }: InteractivePolygonOverlayProps) {
@@ -129,7 +132,8 @@ export function InteractivePolygonOverlay({
   const [showDetectedOverlay, setShowDetectedOverlay] = useState(false);
   const [showCandidates, setShowCandidates] = useState(true);
   const [showFinalPolygon, setShowFinalPolygon] = useState(true);
-  const [showRoi, setShowRoi] = useState(true);
+  const [picking, setPicking] = useState(false);
+  const [pickError, setPickError] = useState<string | null>(null);
 
   useEffect(() => {
     setBrightness(100);
@@ -152,15 +156,14 @@ export function InteractivePolygonOverlay({
   const midRadius = Math.max(4, Math.round((imageWidth * 0.0045) / zoom));
   const fontSize = Math.max(10, Math.round((imageWidth * 0.013) / zoom));
 
-  const roiBounds =
-    activePoints.length >= 3
-      ? {
-          minX: Math.max(0, Math.min(...activePoints.map((p) => p[0])) - 18),
-          minY: Math.max(0, Math.min(...activePoints.map((p) => p[1])) - 18),
-          maxX: Math.min(imageWidth, Math.max(...activePoints.map((p) => p[0])) + 18),
-          maxY: Math.min(imageHeight, Math.max(...activePoints.map((p) => p[1])) + 18),
-        }
-      : null;
+  const POLYGON_PALETTES = [
+    { stroke: "#003C77", fill: "rgba(0, 60, 119, 0.14)", vertexFill: "#003C77", vertexRing: "#FFC217" },
+    { stroke: "#047857", fill: "rgba(4, 120, 87, 0.16)", vertexFill: "#047857", vertexRing: "#ffffff" },
+    { stroke: "#7c3aed", fill: "rgba(124, 58, 237, 0.16)", vertexFill: "#7c3aed", vertexRing: "#ffffff" },
+    { stroke: "#c2410c", fill: "rgba(194, 65, 12, 0.16)", vertexFill: "#c2410c", vertexRing: "#ffffff" },
+  ];
+  const activeIdx = Math.max(0, candidates.findIndex((c) => c.id === activeId));
+  const activePalette = POLYGON_PALETTES[activeIdx % POLYGON_PALETTES.length];
 
   function handleImageLoad(e: SyntheticEvent<HTMLImageElement>) {
     try {
@@ -236,7 +239,24 @@ export function InteractivePolygonOverlay({
     onChangePoints(nextPts);
   }
 
-  function handleSvgClick(e: MouseEvent<SVGSVGElement>) {
+  async function handleSvgClick(e: MouseEvent<SVGSVGElement>) {
+    if (editMode === "pick") {
+      const coords = clientToImageCoords(e.clientX, e.clientY);
+      if (!coords || picking) return;
+      setPicking(true);
+      setPickError(null);
+      try {
+        const pickedPts = await detectParcelFromClick(imageUrl, coords[0], coords[1]);
+        onAddPolygon(pickedPts);
+        setSavedMsg("Bidang terdeteksi");
+        setEditMode("move");
+      } catch (err) {
+        setPickError(err instanceof Error ? err.message : "Gagal mendeteksi bidang di titik ini.");
+      } finally {
+        setPicking(false);
+      }
+      return;
+    }
     if (editMode !== "draw") return;
     const coords = clientToImageCoords(e.clientX, e.clientY);
     if (!coords) return;
@@ -248,7 +268,7 @@ export function InteractivePolygonOverlay({
   }
 
   function handlePointerDown(e: PointerEvent<SVGSVGElement>) {
-    if (editMode === "view" || editMode === "draw") return;
+    if (editMode === "view" || editMode === "draw" || editMode === "pick") return;
 
     if (editMode === "move") {
       const idx = findNearestVertex(e.clientX, e.clientY);
@@ -363,7 +383,12 @@ export function InteractivePolygonOverlay({
 
   return (
     <div className="editor-page" style={{ marginTop: 18 }}>
-      <h2 className="section-heading">Polygon Editor</h2>
+      <div className="editor-header-row">
+        <h2 className="section-heading" style={{ marginBottom: 0 }}>Polygon Editor</h2>
+        <div className="detected-count-badge" title="Jumlah luas/bidang yang terdeteksi pada gambar ini">
+          Bidang terdeteksi: <strong>{candidates.length}</strong>
+        </div>
+      </div>
 
       <div className="warning-banner">
         Koordinat dan luas dalam <strong>piksel</strong> gambar. Ini bukan koordinat geografis dan luasnya bukan meter persegi.
@@ -394,26 +419,33 @@ export function InteractivePolygonOverlay({
         >
           <span className="legend-swatch swatch-amber" /> Polygon final
         </button>
-        <button
-          type="button"
-          className={`legend-toggle ${showRoi ? "active" : ""}`}
-          onClick={() => setShowRoi((v) => !v)}
-          title="Tampilkan/sembunyikan kotak ROI"
-        >
-          <span className="legend-swatch swatch-purple" /> ROI
-        </button>
       </div>
 
       {/* Toolbar Kecerahan, Kontras, Zoom, Klik Titik Manual & Simpan */}
       <div className="interactive-overlay-wrap" style={{ marginBottom: 14 }}>
         <div className="overlay-toolbar">
           <span className="muted-sm">
-            {editMode === "draw"
-              ? `Klik titik sudut bidang (${draftPoints.length} titik), lalu klik Selesai Gambar`
-              : "Geser titik biru untuk edit · Klik (+) tambah sudut · Klik kanan hapus sudut"}
+            {editMode === "pick"
+              ? picking
+                ? "Mendeteksi kotak bidang..."
+                : "Klik di dalam kotak/bidang mana saja (mis. 05709) untuk mendeteksi poligonnya otomatis"
+              : editMode === "draw"
+                ? `Klik titik sudut bidang (${draftPoints.length} titik), lalu klik Selesai Gambar`
+                : "Geser titik biru untuk edit · Klik (+) tambah sudut · Klik kanan hapus sudut"}
           </span>
           <div className="overlay-actions">
             {savedMsg && <span className="saved-pill">{savedMsg}</span>}
+            <button
+              type="button"
+              className={editMode === "pick" ? "primary-btn" : "secondary-btn"}
+              onClick={() => {
+                setPickError(null);
+                setEditMode((m) => (m === "pick" ? "move" : "pick"));
+              }}
+              disabled={picking}
+            >
+              {editMode === "pick" ? "Batal Pilih Kotak" : "Klik Kotak Bidang"}
+            </button>
             <button
               type="button"
               className={editMode === "draw" ? "primary-btn" : "secondary-btn"}
@@ -442,6 +474,11 @@ export function InteractivePolygonOverlay({
             </button>
           </div>
         </div>
+        {pickError && (
+          <div className="error-banner" style={{ marginTop: 4 }}>
+            {pickError}
+          </div>
+        )}
 
         <div className="brightness-bar">
           <label className="slider-label">
@@ -558,41 +595,63 @@ export function InteractivePolygonOverlay({
                   onPointerUp={handlePointerUp}
                   onPointerLeave={handlePointerUp}
                 >
-                  {/* ROI bounding box in purple */}
-                  {showRoi && roiBounds && (
-                    <rect
-                      x={roiBounds.minX}
-                      y={roiBounds.minY}
-                      width={roiBounds.maxX - roiBounds.minX}
-                      height={roiBounds.maxY - roiBounds.minY}
-                      fill="none"
-                      stroke="#7c3aed"
-                      strokeWidth={Math.max(1.5, strokeWidth * 0.65)}
-                      strokeDasharray="8 5"
-                    />
-                  )}
-
-                  {/* Other candidate contours in Kuning Emas (#FFC217) */}
+                  {/* Other digitized polygons (K2, K3, ...) with distinct colors & vertex labels */}
                   {showCandidates &&
-                    candidates
-                      .filter((c) => c.id !== activeId)
-                      .map((c) => (
-                        <polygon
+                    candidates.map((c, idx) => {
+                      if (c.id === activeId) return null;
+                      const pal = POLYGON_PALETTES[idx % POLYGON_PALETTES.length];
+                      return (
+                        <g
                           key={c.id}
-                          points={c.pixel_points.map(([x, y]) => `${x},${y}`).join(" ")}
-                          fill="rgba(255, 194, 23, 0.12)"
-                          stroke="#FFC217"
-                          strokeWidth={Math.max(1.5, strokeWidth * 0.7)}
-                          strokeDasharray="6 4"
-                        />
-                      ))}
+                          style={{ cursor: "pointer" }}
+                          onClick={(e) => {
+                            if (editMode === "pick" || editMode === "draw") return;
+                            e.stopPropagation();
+                            onSelectActiveId(c.id);
+                          }}
+                        >
+                          <polygon
+                            points={c.pixel_points.map(([x, y]) => `${x},${y}`).join(" ")}
+                            fill={pal.fill}
+                            stroke={pal.stroke}
+                            strokeWidth={Math.max(1.8, strokeWidth * 0.85)}
+                            strokeLinejoin="round"
+                          />
+                          {c.pixel_points.map(([x, y], vIdx) => (
+                            <g key={`${c.id}-v-${vIdx}`}>
+                              <circle
+                                cx={x}
+                                cy={y}
+                                r={Math.max(4, vertexRadius * 0.8)}
+                                fill={pal.vertexFill}
+                                stroke={pal.vertexRing}
+                                strokeWidth={Math.max(1.5, strokeWidth * 0.5)}
+                              />
+                              <text
+                                x={x + vertexRadius + 2}
+                                y={y - vertexRadius - 1}
+                                fontSize={Math.max(9, fontSize * 0.85)}
+                                fontWeight="700"
+                                fill={pal.stroke}
+                                stroke="#ffffff"
+                                strokeWidth={Math.max(2, fontSize * 0.2)}
+                                paintOrder="stroke"
+                                style={{ pointerEvents: "none", userSelect: "none" }}
+                              >
+                                {`K${idx + 1}-${vIdx + 1}`}
+                              </text>
+                            </g>
+                          ))}
+                        </g>
+                      );
+                    })}
 
-                  {/* Active polygon in Biru Tua (#003C77) */}
+                  {/* Active polygon in its palette color */}
                   {showFinalPolygon && activePoints.length >= 3 && (
                     <polygon
                       points={polygonPointsAttr}
-                      fill="rgba(0, 60, 119, 0.14)"
-                      stroke="#003C77"
+                      fill={activePalette.fill}
+                      stroke={activePalette.stroke}
                       strokeWidth={strokeWidth}
                       strokeLinejoin="round"
                     />
@@ -602,7 +661,7 @@ export function InteractivePolygonOverlay({
                     <polyline
                       points={polygonPointsAttr}
                       fill="none"
-                      stroke="#003C77"
+                      stroke={activePalette.stroke}
                       strokeWidth={strokeWidth}
                     />
                   )}
@@ -621,7 +680,7 @@ export function InteractivePolygonOverlay({
                           cy={my}
                           r={midRadius}
                           fill="#ffffff"
-                          stroke="#003C77"
+                          stroke={activePalette.stroke}
                           strokeWidth={Math.max(2, strokeWidth * 0.6)}
                           className="mid-handle"
                           onClick={(e) => {
@@ -632,7 +691,7 @@ export function InteractivePolygonOverlay({
                       );
                     })}
 
-                  {/* Vertices + vertex index labels */}
+                  {/* Active polygon vertices + vertex index labels */}
                   {showFinalPolygon &&
                     activePoints.map(([x, y], idx) => (
                       <g key={`v-${idx}`}>
@@ -640,8 +699,8 @@ export function InteractivePolygonOverlay({
                           cx={x}
                           cy={y}
                           r={vertexRadius}
-                          fill="#003C77"
-                          stroke="#FFC217"
+                          fill={activePalette.vertexFill}
+                          stroke={activePalette.vertexRing}
                           strokeWidth={Math.max(2, strokeWidth * 0.7)}
                           className="vertex-handle"
                           onContextMenu={(e) => {
@@ -654,13 +713,13 @@ export function InteractivePolygonOverlay({
                           y={y - vertexRadius - 2}
                           fontSize={fontSize}
                           fontWeight="700"
-                          fill="#0f172a"
+                          fill={activePalette.stroke}
                           stroke="#ffffff"
                           strokeWidth={Math.max(2, fontSize * 0.22)}
                           paintOrder="stroke"
                           style={{ pointerEvents: "none", userSelect: "none" }}
                         >
-                          {idx + 1}
+                          {candidates.length > 1 ? `K${activeIdx + 1}-${idx + 1}` : `${idx + 1}`}
                         </text>
                       </g>
                     ))}
@@ -695,6 +754,7 @@ export function InteractivePolygonOverlay({
                     ["move", "Geser vertex"],
                     ["add", "Tambah vertex"],
                     ["delete", "Hapus vertex"],
+                    ["pick", "Pilih bidang (klik kotak)"],
                     ["view", "Hanya lihat"],
                   ] as const
                 ).map(([val, label]) => (

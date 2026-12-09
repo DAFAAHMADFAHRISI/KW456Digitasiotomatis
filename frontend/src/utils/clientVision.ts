@@ -540,34 +540,68 @@ export async function detectParcelFromClick(
   }
   lumSamples.sort((a, b) => a - b);
   const bgLum = lumSamples[Math.floor(lumSamples.length * 0.75)] || 245;
-  const lineLumThresh = Math.min(225, bgLum - 20);
+  const lineLumThresh = Math.min(234, bgLum - 11);
+
+  const lums = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    lums[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+  }
 
   const barrier = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    const r = data[i * 4];
-    const g = data[i * 4 + 1];
-    const b = data[i * 4 + 2];
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    const [hh, ss, vv] = rgbToHsv(r, g, b);
-    const isColoredLine = ss >= 20 && vv >= 90 && (hh >= 12 && hh <= 50 || hh <= 12 || hh >= 160);
-    if (lum < lineLumThresh || isColoredLine) {
-      barrier[i] = 1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const r = data[i * 4];
+      const g = data[i * 4 + 1];
+      const b = data[i * 4 + 2];
+      const lum = lums[i];
+      const [hh, ss, vv] = rgbToHsv(r, g, b);
+      const isColoredLine =
+        ss >= 16 && vv >= 85 && ((hh >= 12 && hh <= 50) || hh <= 12 || hh >= 160);
+      // Local contrast check to catch faint gray parcel lines
+      let maxNeighborLum = lum;
+      if (x > 2) maxNeighborLum = Math.max(maxNeighborLum, lums[i - 2]);
+      if (x < w - 3) maxNeighborLum = Math.max(maxNeighborLum, lums[i + 2]);
+      if (y > 2) maxNeighborLum = Math.max(maxNeighborLum, lums[i - 2 * w]);
+      if (y < h - 3) maxNeighborLum = Math.max(maxNeighborLum, lums[i + 2 * w]);
+      const isLocalEdge = maxNeighborLum - lum > 14;
+
+      if (lum < lineLumThresh || isColoredLine || isLocalEdge) {
+        barrier[i] = 1;
+      }
     }
   }
 
   const sx = Math.max(0, Math.min(w - 1, Math.round(clickX * scale)));
   const sy = Math.max(0, Math.min(h - 1, Math.round(clickY * scale)));
-  const startIdx = sy * w + sx;
-  const maxRegion = Math.floor(w * h * 0.65);
+  const maxRegion = Math.floor(w * h * 0.55);
 
   let region: Uint8Array | null = null;
-  for (const rad of [2, 3, 5]) {
+  for (const rad of [2, 4, 7, 10]) {
     const sealed = dilateMask(barrier, w, h, rad);
-    if (sealed[startIdx]) continue;
+
+    // If user clicked directly on text/watermark, find nearest open pixel within 20px
+    let seedIdx = sy * w + sx;
+    if (sealed[seedIdx]) {
+      let foundSeed = -1;
+      for (let rr = 1; rr <= 20 && foundSeed === -1; rr++) {
+        for (let dy = -rr; dy <= rr && foundSeed === -1; dy++) {
+          for (let dx = -rr; dx <= rr && foundSeed === -1; dx++) {
+            const nx = sx + dx;
+            const ny = sy + dy;
+            if (nx >= 0 && nx < w && ny >= 0 && ny < h && !sealed[ny * w + nx]) {
+              foundSeed = ny * w + nx;
+            }
+          }
+        }
+      }
+      if (foundSeed === -1) continue;
+      seedIdx = foundSeed;
+    }
 
     const candidateRegion = new Uint8Array(w * h);
-    const queue = [startIdx];
-    candidateRegion[startIdx] = 1;
+    const queue = [seedIdx];
+    candidateRegion[seedIdx] = 1;
     let leaked = false;
 
     for (let q = 0; q < queue.length; q++) {
@@ -577,19 +611,24 @@ export async function detectParcelFromClick(
       }
       const idx = queue[q];
       const x = idx % w;
-      if (x > 0 && !sealed[idx - 1] && !candidateRegion[idx - 1]) {
+      const y = (idx - x) / w;
+      if (x === 0 || x === w - 1 || y === 0 || y === h - 1) {
+        leaked = true;
+        break;
+      }
+      if (!sealed[idx - 1] && !candidateRegion[idx - 1]) {
         candidateRegion[idx - 1] = 1;
         queue.push(idx - 1);
       }
-      if (x < w - 1 && !sealed[idx + 1] && !candidateRegion[idx + 1]) {
+      if (!sealed[idx + 1] && !candidateRegion[idx + 1]) {
         candidateRegion[idx + 1] = 1;
         queue.push(idx + 1);
       }
-      if (idx >= w && !sealed[idx - w] && !candidateRegion[idx - w]) {
+      if (!sealed[idx - w] && !candidateRegion[idx - w]) {
         candidateRegion[idx - w] = 1;
         queue.push(idx - w);
       }
-      if (idx + w < w * h && !sealed[idx + w] && !candidateRegion[idx + w]) {
+      if (!sealed[idx + w] && !candidateRegion[idx + w]) {
         candidateRegion[idx + w] = 1;
         queue.push(idx + w);
       }
@@ -1078,7 +1117,26 @@ export async function detectImageInBrowser(
   }
 
   allCandidates.sort((a, b) => b.score - a.score);
-  const detected: DetectedObjectItem[] = allCandidates.slice(0, 1).map((c, idx) => {
+  const deduped: typeof allCandidates = [];
+  for (const cand of allCandidates) {
+    const cx = cand.pts.reduce((s, p) => s + p[0], 0) / cand.pts.length;
+    const cy = cand.pts.reduce((s, p) => s + p[1], 0) / cand.pts.length;
+    const isDup = deduped.some((k) => {
+      const kx = k.pts.reduce((s, p) => s + p[0], 0) / k.pts.length;
+      const ky = k.pts.reduce((s, p) => s + p[1], 0) / k.pts.length;
+      const dist = Math.hypot(cx - kx, cy - ky);
+      const radius = Math.sqrt(Math.min(cand.area, k.area) / Math.PI);
+      return dist < radius * 0.75;
+    });
+    if (!isDup) deduped.push(cand);
+  }
+
+  const bestScore = deduped[0]?.score ?? 0;
+  const filtered = deduped
+    .filter((c, idx) => idx === 0 || (c.score >= bestScore * 0.55 && c.score >= 80))
+    .slice(0, 5);
+
+  const detected: DetectedObjectItem[] = filtered.map((c, idx) => {
     const periPx = polygonPerimeter(c.pts);
     return {
       id: idx + 1,

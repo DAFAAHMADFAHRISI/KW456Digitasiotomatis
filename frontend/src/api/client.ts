@@ -69,7 +69,7 @@ export const apiClient = {
 
     // Browser-side processing for Netlify / static hosting
     const browserRes = await detectImageInBrowser(file, metersPerPixel);
-    let objs = browserRes.detected_objects.slice(0, 1);
+    let objs = browserRes.detected_objects.slice(0, 5);
     if (objs.length === 0) {
       const w = browserRes.image_width;
       const h = browserRes.image_height;
