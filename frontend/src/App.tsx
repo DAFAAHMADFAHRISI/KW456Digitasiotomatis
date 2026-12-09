@@ -1,18 +1,34 @@
 import { useMemo, useState, type ChangeEvent } from "react";
 import { apiClient } from "./api/client";
 import { ExportPreviewLayout } from "./components/ExportPreviewLayout";
-import {
-  InteractivePolygonOverlay,
-  computePixelArea,
-} from "./components/InteractivePolygonOverlay";
+import { InteractivePolygonOverlay } from "./components/InteractivePolygonOverlay";
 import type {
   DetectedObjectItem,
   ExportFormat,
   ExportResponse,
   ParcelAttributes,
+  PolygonCalibration,
   UploadDigitizeResponse,
   WorkflowStep,
 } from "./types/geospatial";
+import {
+  computeAreaDiff,
+  computeMetersPerPixel,
+  computePixelArea,
+  convertPixelAreaToM2,
+  formatAreaM2,
+  formatPercentId,
+  formatScaleMPerPx,
+  formatSignedDiffM2,
+  parsePositiveDecimal,
+} from "./utils/geospatialCalc";
+
+const EMPTY_CALIBRATION: PolygonCalibration = {
+  officialAreaInput: "",
+  officialAreaM2: null,
+  metersPerPixel: null,
+  isLocked: false,
+};
 
 const STEPS: { id: WorkflowStep; label: string }[] = [
   { id: "digitasi", label: "Digitasi Otomatis" },
@@ -60,14 +76,14 @@ export function App() {
   const [activeId, setActiveId] = useState<number | null>(null);
   const [approved, setApproved] = useState(false);
 
-  // Calibration & CRS
-  const [officialAreaM2, setOfficialAreaM2] = useState<number>(500);
+  // Calibration & CRS (per polygon id)
+  const [calibrationsById, setCalibrationsById] = useState<
+    Record<number, PolygonCalibration>
+  >({});
   const [projectedCrs, setProjectedCrs] = useState<string>("EPSG:23836");
   const [locationMode, setLocationMode] = useState<"provisional" | "anchor">("provisional");
   const [anchorX, setAnchorX] = useState<string>("238000");
   const [anchorY, setAnchorY] = useState<string>("9228000");
-  const [calibrated, setCalibrated] = useState(false);
-  const [calibratedScale, setCalibratedScale] = useState<number>(0.25);
 
   // Parcel attributes
   const [attrsExpanded, setAttrsExpanded] = useState(true);
@@ -102,15 +118,39 @@ export function App() {
     [activeCandidate]
   );
 
-  const computedScaleMPerPx = useMemo(() => {
-    if (activePixelArea <= 0 || officialAreaM2 <= 0) return calibratedScale;
-    return Math.sqrt(officialAreaM2 / activePixelArea);
-  }, [activePixelArea, officialAreaM2, calibratedScale]);
+  const activeCal: PolygonCalibration = useMemo(() => {
+    if (!activeCandidate) return EMPTY_CALIBRATION;
+    return calibrationsById[activeCandidate.id] ?? EMPTY_CALIBRATION;
+  }, [activeCandidate, calibrationsById]);
+
+  const activeScaleMPerPx = useMemo(() => {
+    if (activeCal.isLocked && activeCal.metersPerPixel && activeCal.metersPerPixel > 0) {
+      return activeCal.metersPerPixel;
+    }
+    if (activeCal.officialAreaM2 !== null && activePixelArea > 0) {
+      return computeMetersPerPixel(activeCal.officialAreaM2, activePixelArea);
+    }
+    return null;
+  }, [activeCal, activePixelArea]);
+
+  const isActiveCalibrated =
+    activeScaleMPerPx !== null &&
+    activeScaleMPerPx > 0 &&
+    activeCal.officialAreaM2 !== null &&
+    activeCal.officialAreaM2 > 0 &&
+    activePixelArea > 0;
 
   const activeAreaM2 = useMemo(() => {
-    const scale = calibrated ? calibratedScale : computedScaleMPerPx;
-    return Math.round(activePixelArea * scale * scale * 100) / 100;
-  }, [activePixelArea, calibrated, calibratedScale, computedScaleMPerPx]);
+    if (!isActiveCalibrated || activeScaleMPerPx === null) return null;
+    return convertPixelAreaToM2(activePixelArea, activeScaleMPerPx);
+  }, [isActiveCalibrated, activePixelArea, activeScaleMPerPx]);
+
+  const activeDiffInfo = useMemo(() => {
+    if (!isActiveCalibrated || activeAreaM2 === null || activeCal.officialAreaM2 === null) {
+      return null;
+    }
+    return computeAreaDiff(activeAreaM2, activeCal.officialAreaM2);
+  }, [isActiveCalibrated, activeAreaM2, activeCal.officialAreaM2]);
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -119,7 +159,7 @@ export function App() {
     setUploading(true);
     setUploadError(null);
     setLastExport(null);
-    setCalibrated(false);
+    setCalibrationsById({});
     setApproved(false);
     try {
       const res = await apiClient.uploadAndDetect(file, 0.25);
@@ -148,32 +188,136 @@ export function App() {
 
   function handleUpdateActivePoints(nextPoints: [number, number][]) {
     if (!activeCandidate) return;
+    const targetId = activeCandidate.id;
     setCandidates((prev) =>
       prev.map((item) =>
-        item.id === activeCandidate.id ? { ...item, pixel_points: nextPoints } : item
+        item.id === targetId ? { ...item, pixel_points: nextPoints } : item
       )
     );
+    const nextPxArea = computePixelArea(nextPoints);
+    setCalibrationsById((prev) => {
+      const current = prev[targetId];
+      if (!current || current.isLocked) return prev;
+      const nextScale =
+        current.officialAreaM2 !== null && nextPxArea > 0
+          ? computeMetersPerPixel(current.officialAreaM2, nextPxArea)
+          : null;
+      return {
+        ...prev,
+        [targetId]: {
+          ...current,
+          metersPerPixel: nextScale,
+        },
+      };
+    });
   }
 
   function handleDeleteActivePolygon() {
     if (!activeCandidate) return;
-    const remaining = candidates.filter((c) => c.id !== activeCandidate.id);
+    const removedId = activeCandidate.id;
+    const remaining = candidates.filter((c) => c.id !== removedId);
     setCandidates(remaining);
+    setCalibrationsById((prev) => {
+      const next = { ...prev };
+      delete next[removedId];
+      return next;
+    });
     setActiveId(remaining.length > 0 ? remaining[0].id : null);
   }
 
-  function handleApplyCalibration() {
-    setCalibratedScale(computedScaleMPerPx);
-    setCalibrated(true);
+  function handleAddPolygon(newPoints: [number, number][]) {
+  const nextId = candidates.reduce((m, c) => Math.max(m, c.id), 0) + 1;
+  const pxArea = computePixelArea(newPoints);
+
+  const newItem: DetectedObjectItem = {
+    id: nextId,
+    index: candidates.length + 1,
+    object_type: "parcel",
+    confidence_score: 1,
+    pixel_points: newPoints,
+    pixel_area: pxArea,
+    area_sqm: 0,
+    perimeter_m: 0,
+    geojson: { type: "Polygon", coordinates: [] },
+    validation_status: "manual_click",
+  };
+
+  setCandidates((prev) => [...prev, newItem]);
+  setInitialPointsMap((prev) => ({
+    ...prev,
+    [nextId]: newPoints.map(([x, y]) => [x, y] as [number, number]),
+  }));
+
+  // Saran awal: pakai luas resmi bidang sebelumnya (boleh diubah user)
+  if (activeCal.officialAreaM2 !== null && pxArea > 0) {
+    setCalibrationsById((prev) => ({
+      ...prev,
+      [nextId]: {
+        officialAreaInput: activeCal.officialAreaInput,
+        officialAreaM2: activeCal.officialAreaM2,
+        metersPerPixel: computeMetersPerPixel(activeCal.officialAreaM2!, pxArea),
+        isLocked: false,
+      },
+    }));
+  }
+
+  setActiveId(nextId);
+  setApproved(false);
+}
+
+  function handleChangeOfficialAreaInput(nextInput: string) {
+    if (!activeCandidate) return;
+    const targetId = activeCandidate.id;
+    const parsed = parsePositiveDecimal(nextInput);
+    setCalibrationsById((prev) => {
+      const current = prev[targetId] ?? EMPTY_CALIBRATION;
+      const nextScale = current.isLocked
+        ? current.metersPerPixel
+        : parsed !== null && activePixelArea > 0
+          ? computeMetersPerPixel(parsed, activePixelArea)
+          : null;
+      return {
+        ...prev,
+        [targetId]: {
+          ...current,
+          officialAreaInput: nextInput,
+          officialAreaM2: parsed,
+          metersPerPixel: nextScale,
+        },
+      };
+    });
+  }
+
+  function handleLockScaleFromOfficialArea() {
+    if (!activeCandidate) return;
+    const targetId = activeCandidate.id;
+    const parsed = parsePositiveDecimal(activeCal.officialAreaInput);
+    if (parsed === null || activePixelArea <= 0) return;
+    const lockedScale = computeMetersPerPixel(parsed, activePixelArea);
+    if (lockedScale === null) return;
+    setCalibrationsById((prev) => ({
+      ...prev,
+      [targetId]: {
+        officialAreaInput: activeCal.officialAreaInput,
+        officialAreaM2: parsed,
+        metersPerPixel: lockedScale,
+        isLocked: true,
+      },
+    }));
     setApproved(true);
   }
 
   async function handleExport(format: ExportFormat) {
     if (!activeCandidate) return;
+    if (!isActiveCalibrated || activeScaleMPerPx === null) {
+      setExportError(
+        "Belum dikalibrasi. Silakan masukkan luas resmi (> 0 m²) pada Polygon Editor atau halaman Kalibrasi & CRS."
+      );
+      return;
+    }
     setExportingFormat(format);
     setExportError(null);
     try {
-      const scaleToUse = calibrated ? calibratedScale : computedScaleMPerPx;
       const stemBase = uploadResult?.original_filename
         ? uploadResult.original_filename.replace(/\.[^.]+$/, "")
         : "bidang_tanah";
@@ -181,13 +325,20 @@ export function App() {
 
       const res = await apiClient.exportData({
         pixel_points: activeCandidate.pixel_points,
-        meters_per_pixel: scaleToUse,
+        meters_per_pixel: activeScaleMPerPx,
         projected_crs: projectedCrs,
         custom_filename: customStem,
         export_format: format,
         anchor_x: locationMode === "anchor" ? Number(anchorX) || null : null,
         anchor_y: locationMode === "anchor" ? Number(anchorY) || null : null,
         attributes,
+        parcel_label: activeIndexLabel,
+        calibration_attributes: {
+          luas_m2: activeAreaM2,
+          luas_resmi_m2: activeCal.officialAreaM2,
+          selisih_m2: activeDiffInfo ? activeDiffInfo.diffM2 : null,
+          skala_m_per_px: activeScaleMPerPx,
+        },
       });
       setLastExport(res);
       setApproved(true);
@@ -206,9 +357,14 @@ export function App() {
   }
 
   const epsgNumber = projectedCrs.replace("EPSG:", "");
-  const calibrationStatusText = calibrated
-    ? `${projectedCrs} (${locationMode === "provisional" ? "sementara" : "titik acuan"})`
-    : "— (piksel)";
+  const calibrationStatusText =
+    isActiveCalibrated && activeScaleMPerPx !== null
+      ? `${formatScaleMPerPx(activeScaleMPerPx, 4)} m/px${activeCal.isLocked ? " (terkunci)" : ""}`
+      : "— (piksel)";
+  const sessionAreaText =
+    isActiveCalibrated && activeAreaM2 !== null
+      ? `${formatAreaM2(activeAreaM2)} m²`
+      : "—";
 
   return (
     <div className="app-shell">
@@ -254,10 +410,11 @@ export function App() {
             </li>
             <li>Kandidat: {candidates.length}</li>
             <li>
-              Polygon final: {activeCandidate ? 1 : 0}
+              Polygon final: {candidates.length}
               {approved ? " (disetujui)" : ""}
             </li>
             <li>Kalibrasi: {calibrationStatusText}</li>
+            <li>Luas: {sessionAreaText}</li>
           </ul>
         </div>
       </aside>
@@ -297,7 +454,10 @@ export function App() {
                   <div className="success-banner">
                     Berhasil mendeteksi <strong>{candidates.length}</strong> kandidat polygon dari{" "}
                     <strong>{uploadResult.original_filename}</strong> ({uploadResult.image_width} ×{" "}
-                    {uploadResult.image_height} px). Silakan tinjau atau rapikan garis langsung pada <strong>Polygon Editor</strong> di bawah.
+                    {uploadResult.image_height} px).{" "}
+                    {!isActiveCalibrated
+                      ? "Silakan masukkan luas resmi pada surat ukur (m²) di panel kanan Polygon Editor untuk mengkalibrasi satuan meter persegi."
+                      : "Luas sudah terkalibrasi dalam m²."}
                   </div>
                 </div>
               )}
@@ -317,8 +477,15 @@ export function App() {
                   initialPoints={
                     initialPointsMap[activeCandidate.id] ?? activeCandidate.pixel_points
                   }
+                  officialAreaInput={activeCal.officialAreaInput}
+                  officialAreaM2={activeCal.officialAreaM2}
+                  metersPerPixel={activeScaleMPerPx}
+                  isScaleLocked={activeCal.isLocked}
+                  onChangeOfficialAreaInput={handleChangeOfficialAreaInput}
+                  onLockScaleFromOfficialArea={handleLockScaleFromOfficialArea}
                   onChangePoints={handleUpdateActivePoints}
                   onDeletePolygon={handleDeleteActivePolygon}
+                  onAddPolygon={handleAddPolygon}
                   onNextStep={() => setStep("kalibrasi")}
                 />
               </div>
@@ -340,21 +507,28 @@ export function App() {
             ) : (
               <div className="stack-cards">
                 <section className="card">
-                  <h2 className="section-heading">1. Skala</h2>
-                  <label className="field-label">Luas resmi di dokumen (m²)</label>
+                  <h2 className="section-heading">1. Skala ({activeIndexLabel})</h2>
+                  <label className="field-label" htmlFor="kalibrasi-official-area">
+                    Luas resmi pada surat ukur (m²)
+                  </label>
                   <div className="stepper-input-row">
                     <input
-                      type="number"
-                      step="1"
-                      min="1"
+                      id="kalibrasi-official-area"
+                      type="text"
+                      inputMode="decimal"
                       className="form-input stepper-input"
-                      value={officialAreaM2}
-                      onChange={(e) => setOfficialAreaM2(Math.max(0.01, Number(e.target.value)))}
+                      placeholder=""
+                      value={activeCal.officialAreaInput}
+                      onChange={(e) => handleChangeOfficialAreaInput(e.target.value)}
                     />
                     <button
                       type="button"
                       className="stepper-btn"
-                      onClick={() => setOfficialAreaM2((v) => Math.max(1, v - 10))}
+                      onClick={() => {
+                        const base = activeCal.officialAreaM2 ?? 10;
+                        const next = Math.max(1, Number((base - 10).toFixed(2)));
+                        handleChangeOfficialAreaInput(String(next));
+                      }}
                       aria-label="Kurangi luas"
                     >
                       −
@@ -362,14 +536,24 @@ export function App() {
                     <button
                       type="button"
                       className="stepper-btn"
-                      onClick={() => setOfficialAreaM2((v) => v + 10)}
+                      onClick={() => {
+                        const base = activeCal.officialAreaM2 ?? 0;
+                        const next = Number((base + 10).toFixed(2));
+                        handleChangeOfficialAreaInput(String(next));
+                      }}
                       aria-label="Tambah luas"
                     >
                       +
                     </button>
                   </div>
                   <div className="scale-readout">
-                    Skala hasil hitung: <strong>{computedScaleMPerPx.toFixed(5)} m/px</strong>
+                    Skala hasil hitung:{" "}
+                    <strong>
+                      {activeScaleMPerPx !== null
+                        ? `${formatScaleMPerPx(activeScaleMPerPx, 5)} m/px`
+                        : "Belum dikalibrasi (masukkan luas resmi > 0)"}
+                    </strong>
+                    {activeCal.isLocked && " — terkunci"}
                   </div>
                 </section>
 
@@ -447,9 +631,15 @@ export function App() {
                   <button
                     type="button"
                     className="primary-btn"
-                    onClick={handleApplyCalibration}
+                    disabled={
+                      parsePositiveDecimal(activeCal.officialAreaInput) === null ||
+                      activePixelArea <= 0
+                    }
+                    onClick={handleLockScaleFromOfficialArea}
                   >
-                    Terapkan kalibrasi
+                    {activeCal.isLocked
+                      ? "Perbarui & Kunci Kalibrasi"
+                      : "Terapkan Skala dari Luas Resmi"}
                   </button>
                 </div>
 
@@ -461,13 +651,31 @@ export function App() {
                         <tr>
                           <th>ID</th>
                           <th className="text-right">Luas (m²)</th>
+                          <th className="text-right">Luas resmi (m²)</th>
+                          <th className="text-right">Selisih</th>
+                          <th className="text-right">Skala (m/px)</th>
                         </tr>
                       </thead>
                       <tbody>
                         <tr>
                           <td>{activeIndexLabel}</td>
                           <td className="text-right">
-                            {Math.round(activeAreaM2).toLocaleString("en-US")}
+                            {activeAreaM2 !== null ? `${formatAreaM2(activeAreaM2)} m²` : "—"}
+                          </td>
+                          <td className="text-right">
+                            {activeCal.officialAreaM2 !== null
+                              ? `${formatAreaM2(activeCal.officialAreaM2)} m²`
+                              : "—"}
+                          </td>
+                          <td className="text-right">
+                            {activeDiffInfo
+                              ? `${formatSignedDiffM2(activeDiffInfo.diffM2)} m² (${formatPercentId(activeDiffInfo.diffPercent)}%)`
+                              : "—"}
+                          </td>
+                          <td className="text-right">
+                            {activeScaleMPerPx !== null
+                              ? formatScaleMPerPx(activeScaleMPerPx, 4)
+                              : "—"}
                           </td>
                         </tr>
                       </tbody>
@@ -480,7 +688,7 @@ export function App() {
                     type="button"
                     className="primary-btn"
                     onClick={() => {
-                      if (!calibrated) handleApplyCalibration();
+                      if (!activeCal.isLocked) handleLockScaleFromOfficialArea();
                       setStep("export");
                     }}
                   >
@@ -512,8 +720,10 @@ export function App() {
                           <th>ID</th>
                           <th>Vertex</th>
                           <th>Luas (m²)</th>
+                          <th>Luas resmi (m²)</th>
+                          <th>Selisih</th>
                           <th>Sumber</th>
-                          <th>Skala</th>
+                          <th>Skala (m/px)</th>
                           <th>EPSG</th>
                           <th>Status</th>
                           <th>Nama pemilik</th>
@@ -528,9 +738,25 @@ export function App() {
                         <tr>
                           <td>{activeIndexLabel}</td>
                           <td>{activeCandidate.pixel_points.length}</td>
-                          <td>{Math.round(activeAreaM2)}</td>
+                          <td>
+                            {activeAreaM2 !== null ? `${formatAreaM2(activeAreaM2)} m²` : "—"}
+                          </td>
+                          <td>
+                            {activeCal.officialAreaM2 !== null
+                              ? `${formatAreaM2(activeCal.officialAreaM2)} m²`
+                              : "—"}
+                          </td>
+                          <td>
+                            {activeDiffInfo
+                              ? `${formatSignedDiffM2(activeDiffInfo.diffM2)} m² (${formatPercentId(activeDiffInfo.diffPercent)}%)`
+                              : "—"}
+                          </td>
                           <td>{uploadResult?.original_filename ?? "—"}</td>
-                          <td>{(calibrated ? calibratedScale : computedScaleMPerPx).toFixed(4)}</td>
+                          <td>
+                            {activeScaleMPerPx !== null
+                              ? formatScaleMPerPx(activeScaleMPerPx, 4)
+                              : "—"}
+                          </td>
                           <td>{epsgNumber}</td>
                           <td>{locationMode === "provisional" ? "PROVISIONAL" : "ANCHOR"}</td>
                           <td>{attributes.nama_pemilik || "—"}</td>
@@ -743,6 +969,14 @@ export function App() {
                       type="button"
                       className="btn-export"
                       disabled={exportingFormat !== null}
+                      onClick={() => handleExport("csv")}
+                    >
+                      {exportingFormat === "csv" ? "Membuat..." : "Buat CSV"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-export"
+                      disabled={exportingFormat !== null}
                       onClick={() => handleExport("shapefile")}
                     >
                       {exportingFormat === "shapefile" ? "Membuat..." : "Buat Shapefile (.zip)"}
@@ -764,6 +998,12 @@ export function App() {
                       {exportingFormat === "dxf" ? "Membuat..." : "Buat DXF"}
                     </button>
                   </div>
+
+                  {!isActiveCalibrated && (
+                    <div className="warning-banner" style={{ marginTop: 12 }}>
+                      Belum dikalibrasi, masukkan luas resmi pada surat ukur (&gt; 0 m²) sebelum mengekspor data.
+                    </div>
+                  )}
 
                   {exportError && <div className="error-banner" style={{ marginTop: 12 }}>{exportError}</div>}
 
@@ -823,6 +1063,43 @@ export function App() {
             <p className="page-subtitle">
               Pilih file <code>.dxf</code> atau <code>.dwg</code> hasil export untuk melihat pratinjau layout poligon CAD-nya.
             </p>
+            {activeCandidate && isActiveCalibrated && activeAreaM2 !== null && activeScaleMPerPx !== null && (
+              <div className="card" style={{ marginBottom: 16 }}>
+                <h2 className="section-heading">Ringkasan Kalibrasi Aktif ({activeIndexLabel})</h2>
+                <div className="table-wrap">
+                  <table className="data-table compact">
+                    <thead>
+                      <tr>
+                        <th>ID</th>
+                        <th>Luas (m²)</th>
+                        <th>Luas resmi (m²)</th>
+                        <th>Selisih</th>
+                        <th>Skala (m/px)</th>
+                        <th>File terakhir</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td>{activeIndexLabel}</td>
+                        <td>{formatAreaM2(activeAreaM2)} m²</td>
+                        <td>
+                          {activeCal.officialAreaM2 !== null
+                            ? `${formatAreaM2(activeCal.officialAreaM2)} m²`
+                            : "—"}
+                        </td>
+                        <td>
+                          {activeDiffInfo
+                            ? `${formatSignedDiffM2(activeDiffInfo.diffM2)} m² (${formatPercentId(activeDiffInfo.diffPercent)}%)`
+                            : "—"}
+                        </td>
+                        <td>{formatScaleMPerPx(activeScaleMPerPx, 4)}</td>
+                        <td>{lastExport ? lastExport.filename : "—"}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
             <div className="card">
               <ExportPreviewLayout />
             </div>

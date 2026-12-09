@@ -1,4 +1,5 @@
 import type {
+  ExportCalibrationAttributes,
   ExportFormat,
   ExportPreviewResponse,
   ExportResponse,
@@ -6,21 +7,14 @@ import type {
   ParcelAttributes,
   UploadDigitizeResponse,
 } from "../types/geospatial";
-import { buildDxfFromPixels, parseDxfFileInBrowser } from "../utils/clientCad";
+import {
+  buildCsvFromParcel,
+  buildDxfFromPixels,
+  parseDxfFileInBrowser,
+} from "../utils/clientCad";
 import { detectImageInBrowser } from "../utils/clientVision";
 
 export const API_BASE_URL: string = "";
-
-function isLocalBackend(): boolean {
-  if (typeof window === "undefined") return false;
-  const host = window.location.hostname;
-  return host === "localhost" || host === "127.0.0.1";
-}
-
-function isJsonResponse(res: Response): boolean {
-  const ct = res.headers.get("content-type") || "";
-  return ct.includes("application/json");
-}
 
 function buildBrowserGeoJson(
   pixelPoints: [number, number][],
@@ -28,7 +22,9 @@ function buildBrowserGeoJson(
   projectedCrs: string,
   anchorX?: number | null,
   anchorY?: number | null,
-  attributes?: ParcelAttributes
+  attributes?: ParcelAttributes,
+  calibrationAttributes?: ExportCalibrationAttributes,
+  parcelLabel?: string
 ): string {
   const originX = anchorX ?? 747200; // Approx Sampang in EPSG:23836/32749 meters
   const originY = anchorY ?? 9205000;
@@ -39,10 +35,28 @@ function buildBrowserGeoJson(
   ]);
   if (ring.length > 0) ring.push(ring[0]);
 
-  const props: Record<string, string | number> = {
-    id: "K1",
+  const props: Record<string, string | number | null> = {
+    id: parcelLabel || "K1",
     crs: projectedCrs,
   };
+  if (calibrationAttributes) {
+    props.luas_m2 =
+      calibrationAttributes.luas_m2 !== null
+        ? Number(calibrationAttributes.luas_m2.toFixed(2))
+        : null;
+    props.luas_resmi_m2 =
+      calibrationAttributes.luas_resmi_m2 !== null
+        ? Number(calibrationAttributes.luas_resmi_m2.toFixed(2))
+        : null;
+    props.selisih_m2 =
+      calibrationAttributes.selisih_m2 !== null
+        ? Number(calibrationAttributes.selisih_m2.toFixed(2))
+        : null;
+    props.skala_m_per_px =
+      calibrationAttributes.skala_m_per_px !== null
+        ? Number(calibrationAttributes.skala_m_per_px.toFixed(6))
+        : null;
+  }
   if (attributes) {
     for (const [k, v] of Object.entries(attributes)) {
       if (v && v.trim()) props[k] = v.trim();
@@ -68,14 +82,6 @@ function buildBrowserGeoJson(
 
 export const apiClient = {
   getHealth: async (): Promise<HealthResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const res = await fetch(`${API_BASE_URL}/health`);
-        if (res.ok && isJsonResponse(res)) return res.json();
-      } catch {
-        // Static hosting fallback
-      }
-    }
     return { status: "ok", mode: "browser" };
   },
 
@@ -83,30 +89,6 @@ export const apiClient = {
     file: File,
     metersPerPixel: number
   ): Promise<UploadDigitizeResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const formData = new FormData();
-        formData.append("file", file);
-        formData.append("meters_per_pixel", String(metersPerPixel));
-        const res = await fetch(`${API_BASE_URL}/api/digitize/upload`, {
-          method: "POST",
-          body: formData,
-        });
-        if (res.ok && isJsonResponse(res)) {
-          return res.json();
-        }
-        if (res.status !== 404 && res.status !== 405 && isJsonResponse(res)) {
-          const err = await res.json().catch(() => ({ detail: "Gagal memproses gambar." }));
-          throw new Error(err.detail || "Gagal memproses gambar.");
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message !== "Failed to fetch" && !err.message.includes("NetworkError")) {
-          throw err;
-        }
-      }
-    }
-
-    // Browser-side processing for Netlify / static hosting
     const browserRes = await detectImageInBrowser(file, metersPerPixel);
     let objs = browserRes.detected_objects.slice(0, 1);
     if (objs.length === 0) {
@@ -148,43 +130,9 @@ export const apiClient = {
     anchor_x?: number | null;
     anchor_y?: number | null;
     attributes?: ParcelAttributes;
+    calibration_attributes?: ExportCalibrationAttributes;
+    parcel_label?: string;
   }): Promise<ExportResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/export`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            pixel_points: payload.pixel_points,
-            meters_per_pixel: payload.meters_per_pixel,
-            projected_crs: payload.projected_crs,
-            custom_filename: payload.custom_filename,
-            export_format: payload.export_format,
-            anchor_x: payload.anchor_x ?? null,
-            anchor_y: payload.anchor_y ?? null,
-            nama_pemilik: payload.attributes?.nama_pemilik || "",
-            no_hak: payload.attributes?.no_hak || "",
-            nib: payload.attributes?.nib || "",
-            desa: payload.attributes?.desa || "",
-            kecamatan: payload.attributes?.kecamatan || "",
-            keterangan: payload.attributes?.keterangan || "",
-          }),
-        });
-        if (res.ok && isJsonResponse(res)) {
-          return res.json();
-        }
-        if (res.status !== 404 && res.status !== 405 && isJsonResponse(res)) {
-          const err = await res.json().catch(() => ({ detail: "Gagal mengekspor data." }));
-          throw new Error(err.detail || "Gagal mengekspor data.");
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message !== "Failed to fetch" && !err.message.includes("NetworkError")) {
-          throw err;
-        }
-      }
-    }
-
-    // Browser-side fallback for Netlify static hosting
     const cleanName =
       (payload.custom_filename || "hasil_digitasi_bidang")
         .trim()
@@ -192,12 +140,35 @@ export const apiClient = {
         .replace(/[^A-Za-z0-9._-]+/g, "_") || "hasil_digitasi_bidang";
 
     if (payload.export_format === "dxf") {
-      const dxfText = buildDxfFromPixels(payload.pixel_points, payload.meters_per_pixel);
+      const dxfText = buildDxfFromPixels(
+        payload.pixel_points,
+        payload.meters_per_pixel,
+        payload.calibration_attributes,
+        payload.attributes
+      );
       const blob = new Blob([dxfText], { type: "application/dxf" });
       return {
         requested_format: "dxf",
         actual_format: "dxf",
         filename: `${cleanName}.dxf`,
+        download_url: URL.createObjectURL(blob),
+      };
+    }
+
+    if (payload.export_format === "csv") {
+      const csvText = buildCsvFromParcel({
+        label: payload.parcel_label || "K1",
+        pixelPoints: payload.pixel_points,
+        metersPerPixel: payload.meters_per_pixel,
+        projectedCrs: payload.projected_crs,
+        calibrationAttrs: payload.calibration_attributes,
+        parcelAttrs: payload.attributes,
+      });
+      const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+      return {
+        requested_format: "csv",
+        actual_format: "csv",
+        filename: `${cleanName}.csv`,
         download_url: URL.createObjectURL(blob),
       };
     }
@@ -208,7 +179,9 @@ export const apiClient = {
       payload.projected_crs,
       payload.anchor_x,
       payload.anchor_y,
-      payload.attributes
+      payload.attributes,
+      payload.calibration_attributes,
+      payload.parcel_label
     );
     const blob = new Blob([geojsonText], { type: "application/geo+json" });
     return {
@@ -219,26 +192,11 @@ export const apiClient = {
       note:
         payload.export_format === "geojson"
           ? null
-          : "Mode static Netlify: diekspor sebagai GeoJSON (jalankan server Python lokal untuk Shapefile/GeoPackage).",
+          : "Mode frontend murni: diekspor sebagai GeoJSON lengkap dengan atribut kalibrasi.",
     };
   },
 
   previewUploadedCad: async (file: File): Promise<ExportPreviewResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const formData = new FormData();
-        formData.append("file", file);
-        const res = await fetch(`${API_BASE_URL}/api/exports/preview-upload`, {
-          method: "POST",
-          body: formData,
-        });
-        if (res.ok && isJsonResponse(res)) {
-          return res.json();
-        }
-      } catch {
-        // Static hosting fallback
-      }
-    }
     return parseDxfFileInBrowser(file);
   },
 };
