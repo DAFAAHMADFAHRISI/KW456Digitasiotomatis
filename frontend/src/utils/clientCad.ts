@@ -1,13 +1,23 @@
-import type { ExportPreviewResponse } from "../types/geospatial";
+import type { ExportPreviewResponse, ParcelAttributes } from "../types/geospatial";
+import { pixelsToProjectedRing } from "./clientGeo";
 
-export function buildDxfFromPixels(
+export function buildDxfFromProjected(
   pixelPoints: [number, number][],
-  metersPerPixel: number
+  metersPerPixel: number,
+  projectedCrs: string = "EPSG:23836",
+  anchorX?: number | null,
+  anchorY?: number | null,
+  attributes?: ParcelAttributes
 ): string {
-  const pts = pixelPoints.map(([x, y]) => [
-    (x * metersPerPixel).toFixed(4),
-    (-y * metersPerPixel).toFixed(4),
-  ]);
+  const { ring, areaM2, centroid } = pixelsToProjectedRing(
+    pixelPoints,
+    metersPerPixel,
+    projectedCrs,
+    anchorX,
+    anchorY
+  );
+  // LWPOLYLINE with flag 1 (closed) expects vertices without duplicating the last point
+  const openRing = ring.length > 1 ? ring.slice(0, -1) : ring;
 
   const lines: string[] = [
     "0",
@@ -39,6 +49,16 @@ export function buildDxfFromPixels(
     "6",
     "CONTINUOUS",
     "0",
+    "LAYER",
+    "2",
+    "PARCEL_INFO",
+    "70",
+    "0",
+    "62",
+    "7",
+    "6",
+    "CONTINUOUS",
+    "0",
     "ENDTAB",
     "0",
     "ENDSEC",
@@ -53,17 +73,49 @@ export function buildDxfFromPixels(
     "62",
     "5",
     "90",
-    String(pts.length),
+    String(openRing.length),
     "70",
     "1",
   ];
 
-  for (const [x, y] of pts) {
-    lines.push("10", x, "20", y);
+  for (const [x, y] of openRing) {
+    lines.push("10", x.toFixed(4), "20", y.toFixed(4));
+  }
+
+  if (attributes) {
+    const attrLines: string[] = [];
+    for (const [k, v] of Object.entries(attributes)) {
+      const val = (v || "").trim();
+      if (val) attrLines.push(`${k}: ${val}`);
+    }
+    if (attrLines.length > 0) {
+      const charHeight = Math.max(0.6, Math.sqrt(Math.max(1, areaM2)) * 0.04);
+      lines.push(
+        "0",
+        "MTEXT",
+        "8",
+        "PARCEL_INFO",
+        "10",
+        centroid[0].toFixed(4),
+        "20",
+        centroid[1].toFixed(4),
+        "40",
+        charHeight.toFixed(3),
+        "1",
+        attrLines.join("\\P")
+      );
+    }
   }
 
   lines.push("0", "ENDSEC", "0", "EOF");
   return lines.join("\n");
+}
+
+export function buildDxfFromPixels(
+  pixelPoints: [number, number][],
+  metersPerPixel: number
+): string {
+  return buildDxfFromProjected(pixelPoints, metersPerPixel, "EPSG:23836");
 }
 
 export async function parseDxfFileInBrowser(

@@ -285,12 +285,12 @@ function traceOuterBoundary(
 function simplifyParcelPolygon(
   pts: [number, number][],
   imgDiag: number,
-  edgeRatio: number = 0.032,
-  angleDeg: number = 16
+  edgeRatio: number = 0.036,
+  angleDeg: number = 15
 ): [number, number][] {
   if (pts.length <= 3) return pts;
 
-  const minEdge = Math.max(7, imgDiag * edgeRatio);
+  const minEdge = Math.max(11, imgDiag * edgeRatio);
   const merged: [number, number][] = [pts[0]];
   for (let i = 1; i < pts.length; i++) {
     const dx = pts[i][0] - merged[merged.length - 1][0];
@@ -871,9 +871,9 @@ export async function detectImageInBrowser(
       const rawBoundary = traceOuterBoundary(compMask, w, h);
       if (rawBoundary.length < 12) continue;
       const peri = polygonPerimeter(rawBoundary);
-      const rawSimplified = douglasPeucker(rawBoundary, Math.max(3.5, peri * 0.012));
+      const rawSimplified = douglasPeucker(rawBoundary, Math.max(5, peri * 0.018));
       if (rawSimplified.length < 3) continue;
-      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h));
+      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.036, 15);
       const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
       const polyArea = polygonArea(snapped);
       if (polyArea < imgArea * 0.015) continue;

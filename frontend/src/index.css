@@ -39,13 +39,14 @@ body {
   width: 34px;
   height: 34px;
   border-radius: 8px;
-  background: #b45309;
-  color: #ffffff;
+  background: #003C77;
+  color: #FFC217;
   font-weight: 700;
   display: grid;
   place-items: center;
   font-size: 0.85rem;
   flex-shrink: 0;
+  border: 1.5px solid #FFC217;
 }
 
 .brand-title {
@@ -99,14 +100,14 @@ body {
 }
 
 .step-btn.active {
-  background: #fef3c7;
-  color: #b45309;
+  background: rgba(255, 194, 23, 0.22);
+  color: #003C77;
   font-weight: 600;
 }
 
 .step-btn.active .radio-dot {
-  border: 5px solid #b45309;
-  background: #ffffff;
+  border: 5px solid #003C77;
+  background: #FFC217;
 }
 
 .session-card {
@@ -200,15 +201,15 @@ body {
   background: #f1f5f9;
   padding: 2px 6px;
   border-radius: 4px;
-  color: #b45309;
+  color: #003C77;
   font-size: 0.8rem;
 }
 
 /* BANNERS */
 .warning-banner {
-  background: #fef9e7;
-  border: 1px solid #f5e6b3;
-  color: #7c5800;
+  background: rgba(255, 194, 23, 0.18);
+  border: 1px solid #FFC217;
+  color: #5c4300;
   padding: 10px 14px;
   border-radius: 8px;
   font-size: 0.85rem;
@@ -243,7 +244,7 @@ body {
 }
 
 .download-link {
-  color: #b45309;
+  color: #003C77;
   font-weight: 600;
   margin-left: 6px;
 }
@@ -254,19 +255,20 @@ body {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  background: #b45309;
+  background: #003C77;
   color: #ffffff;
-  border: none;
+  border: 1px solid #003C77;
   border-radius: 8px;
   padding: 9px 16px;
   font-size: 0.88rem;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease;
 }
 
 .primary-btn:hover:not(:disabled) {
-  background: #92400e;
+  background: #002b57;
+  border-color: #FFC217;
 }
 
 .primary-btn:disabled {
@@ -317,9 +319,9 @@ body {
 }
 
 .btn-export:hover:not(:disabled) {
-  background: #fef3c7;
-  border-color: #b45309;
-  color: #b45309;
+  background: rgba(255, 194, 23, 0.18);
+  border-color: #003C77;
+  color: #003C77;
 }
 
 .btn-export:disabled {
@@ -361,7 +363,7 @@ body {
 
 .form-input:focus,
 .form-select:focus {
-  border-color: #b45309;
+  border-color: #003C77;
   background: #ffffff;
 }
 
@@ -427,7 +429,7 @@ body {
 }
 
 .radio-option input[type="radio"] {
-  accent-color: #b45309;
+  accent-color: #003C77;
   width: 15px;
   height: 15px;
   cursor: pointer;
@@ -584,7 +586,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  background: #b45309;
+  background: #003C77;
   color: #ffffff;
   border-radius: 8px;
   padding: 9px 16px;
@@ -650,8 +652,8 @@ body {
 }
 
 .candidate-row.selected {
-  border-color: #b45309;
-  background: #fffbeb;
+  border-color: #003C77;
+  background: rgba(255, 194, 23, 0.14);
 }
 
 .candidate-title {
@@ -703,13 +705,13 @@ body {
 }
 
 .swatch-blue {
-  background: #2563eb;
+  background: #003C77;
 }
 .swatch-orange {
-  background: #f59e0b;
+  background: #FFC217;
 }
 .swatch-amber {
-  background: #2563eb;
+  background: #003C77;
 }
 .swatch-purple {
   background: #7c3aed;
@@ -759,7 +761,7 @@ body {
 
 .slider-label input[type="range"],
 .brand-slider {
-  accent-color: #b45309;
+  accent-color: #003C77;
   cursor: pointer;
 }
 
@@ -874,7 +876,7 @@ body {
 .slider-val {
   font-size: 0.82rem;
   font-weight: 600;
-  color: #b45309;
+  color: #003C77;
 }
 
 .brand-slider {
