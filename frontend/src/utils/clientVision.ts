@@ -846,10 +846,44 @@ export async function detectImageInBrowser(
     if (lums[i] < 135 || isYellow) boundaryMask[i] = 1;
   }
 
-  const thickDark =
+  const thickDarkRaw =
     Math.min(w, h) < 600
       ? dilateMask2x2(erodeMask2x2(veryDark, w, h), w, h)
       : dilateMask(erodeMask(veryDark, w, h, 1), w, h, 1);
+
+  // Remove small isolated text components (e.g. "04843", "05711") so they never split a parcel
+  const thickDark = new Uint8Array(imgArea);
+  {
+    const visitedTd = new Uint8Array(imgArea);
+    const minCompPx = Math.max(40, Math.floor(imgArea * 0.0015));
+    const minSpan = Math.max(18, Math.round(Math.min(w, h) * 0.08));
+    for (let start = 0; start < imgArea; start++) {
+      if (!thickDarkRaw[start] || visitedTd[start]) continue;
+      const q = [start];
+      visitedTd[start] = 1;
+      let minX = w, minY = h, maxX = 0, maxY = 0;
+      for (let qi = 0; qi < q.length; qi++) {
+        const idx = q[qi];
+        const x = idx % w;
+        const y = (idx - x) / w;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
+          if (n >= 0 && n < imgArea && thickDarkRaw[n] && !visitedTd[n]) {
+            if (Math.abs((n % w) - x) <= 1) {
+              visitedTd[n] = 1;
+              q.push(n);
+            }
+          }
+        }
+      }
+      if (q.length >= minCompPx || maxX - minX >= minSpan || maxY - minY >= minSpan) {
+        for (const idx of q) thickDark[idx] = 1;
+      }
+    }
+  }
 
   const allCandidates: { pts: [number, number][]; area: number; score: number }[] = [];
 

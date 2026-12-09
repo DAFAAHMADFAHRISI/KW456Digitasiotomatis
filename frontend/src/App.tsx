@@ -56,7 +56,6 @@ export function App() {
   const [candidates, setCandidates] = useState<DetectedObjectItem[]>([]);
   const [initialPointsMap, setInitialPointsMap] = useState<Record<number, [number, number][]>>({});
   const [activeId, setActiveId] = useState<number | null>(null);
-  const [approved, setApproved] = useState(false);
 
   // Calibration & CRS
   const [officialAreaM2, setOfficialAreaM2] = useState<number>(500);
@@ -118,7 +117,6 @@ export function App() {
     setUploadError(null);
     setLastExport(null);
     setCalibrated(false);
-    setApproved(false);
     try {
       const res = await apiClient.uploadAndDetect(file, 0.25);
       setUploadResult(res);
@@ -187,7 +185,6 @@ export function App() {
   function handleApplyCalibration() {
     setCalibratedScale(computedScaleMPerPx);
     setCalibrated(true);
-    setApproved(true);
   }
 
   async function handleExport(format: ExportFormat) {
@@ -212,7 +209,6 @@ export function App() {
         attributes,
       });
       setLastExport(res);
-      setApproved(true);
 
       const link = document.createElement("a");
       link.href = res.download_url;
@@ -228,9 +224,6 @@ export function App() {
   }
 
   const epsgNumber = projectedCrs.replace("EPSG:", "");
-  const calibrationStatusText = calibrated
-    ? `${projectedCrs}${useCustomAnchor ? " (titik acuan)" : ""}`
-    : "— (piksel)";
 
   return (
     <div className="app-shell">
@@ -260,28 +253,6 @@ export function App() {
             </button>
           ))}
         </nav>
-
-        <hr className="sidebar-divider" />
-
-        <div className="session-card">
-          <div className="session-title">Status sesi</div>
-          <ul className="session-list">
-            <li>
-              Gambar:{" "}
-              {uploadResult ? (
-                <span>✅ {uploadResult.original_filename}</span>
-              ) : (
-                <span>—</span>
-              )}
-            </li>
-            <li>Kandidat: {candidates.length}</li>
-            <li>
-              Polygon final: {activeCandidate ? 1 : 0}
-              {approved ? " (disetujui)" : ""}
-            </li>
-            <li>Kalibrasi: {calibrationStatusText}</li>
-          </ul>
-        </div>
       </aside>
 
       <main className="main-content">
