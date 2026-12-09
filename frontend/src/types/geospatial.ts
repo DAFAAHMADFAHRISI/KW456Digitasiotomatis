@@ -1,8 +1,7 @@
 export type WorkflowStep =
   | "digitasi"
   | "kalibrasi"
-  | "export"
-  | "hasil";
+  | "export";
 
 export type ExportFormat = "geojson" | "shapefile" | "geopackage" | "dxf";
 
