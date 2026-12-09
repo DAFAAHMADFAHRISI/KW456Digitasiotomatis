@@ -168,7 +168,7 @@ def _simplify_parcel_polygon(
     if len(pts) <= 3:
         return pts
 
-    min_edge = max(6.0, img_diag * 0.025)
+    min_edge = max(11.0, img_diag * 0.036)
     merged: List[Tuple[int, int]] = [pts[0]]
     for pt in pts[1:]:
         dx = pt[0] - merged[-1][0]
@@ -184,7 +184,7 @@ def _simplify_parcel_polygon(
     if len(merged) <= 3:
         return merged
 
-    cos_thresh = float(np.cos(np.radians(12.0)))
+    cos_thresh = float(np.cos(np.radians(15.0)))
     cleaned: List[Tuple[int, int]] = []
     n = len(merged)
     for i in range(n):
@@ -474,7 +474,7 @@ def _detect_yellow_parcels(
             touches = int(bx <= 2) + int(by <= 2) + int(bx2 >= w - 3) + int(by2 >= h - 3)
             if touches >= 3:
                 continue
-            cand = _build_candidate(comp, gray, ymask, thick_dark, img_area, img_diag, eps_ratio=0.009, base_bonus=25.0)
+            cand = _build_candidate(comp, gray, ymask, thick_dark, img_area, img_diag, eps_ratio=0.018, base_bonus=25.0)
             if cand is not None:
                 results.append(cand)
         if not results:

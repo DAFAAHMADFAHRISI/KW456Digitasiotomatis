@@ -572,7 +572,7 @@ export function InteractivePolygonOverlay({
                     />
                   )}
 
-                  {/* Other candidate contours in orange */}
+                  {/* Other candidate contours in Kuning Emas (#FFC217) */}
                   {showCandidates &&
                     candidates
                       .filter((c) => c.id !== activeId)
@@ -580,19 +580,19 @@ export function InteractivePolygonOverlay({
                         <polygon
                           key={c.id}
                           points={c.pixel_points.map(([x, y]) => `${x},${y}`).join(" ")}
-                          fill="rgba(245, 158, 11, 0.08)"
-                          stroke="#f59e0b"
+                          fill="rgba(255, 194, 23, 0.12)"
+                          stroke="#FFC217"
                           strokeWidth={Math.max(1.5, strokeWidth * 0.7)}
                           strokeDasharray="6 4"
                         />
                       ))}
 
-                  {/* Active polygon in blue (signature app color) */}
+                  {/* Active polygon in Biru Tua (#003C77) */}
                   {showFinalPolygon && activePoints.length >= 3 && (
                     <polygon
                       points={polygonPointsAttr}
-                      fill="rgba(37, 99, 235, 0.14)"
-                      stroke="#2563eb"
+                      fill="rgba(0, 60, 119, 0.14)"
+                      stroke="#003C77"
                       strokeWidth={strokeWidth}
                       strokeLinejoin="round"
                     />
@@ -602,7 +602,7 @@ export function InteractivePolygonOverlay({
                     <polyline
                       points={polygonPointsAttr}
                       fill="none"
-                      stroke="#2563eb"
+                      stroke="#003C77"
                       strokeWidth={strokeWidth}
                     />
                   )}
@@ -621,7 +621,7 @@ export function InteractivePolygonOverlay({
                           cy={my}
                           r={midRadius}
                           fill="#ffffff"
-                          stroke="#2563eb"
+                          stroke="#003C77"
                           strokeWidth={Math.max(2, strokeWidth * 0.6)}
                           className="mid-handle"
                           onClick={(e) => {
@@ -640,8 +640,8 @@ export function InteractivePolygonOverlay({
                           cx={x}
                           cy={y}
                           r={vertexRadius}
-                          fill="#2563eb"
-                          stroke="#ffffff"
+                          fill="#003C77"
+                          stroke="#FFC217"
                           strokeWidth={Math.max(2, strokeWidth * 0.7)}
                           className="vertex-handle"
                           onContextMenu={(e) => {
