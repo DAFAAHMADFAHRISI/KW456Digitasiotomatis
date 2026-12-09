@@ -291,16 +291,6 @@ export function App() {
               </div>
 
               {uploadError && <div className="error-banner">{uploadError}</div>}
-
-              {uploadResult && (
-                <div className="upload-result-box">
-                  <div className="success-banner">
-                    Berhasil mendeteksi <strong>{candidates.length}</strong> kandidat polygon dari{" "}
-                    <strong>{uploadResult.original_filename}</strong> ({uploadResult.image_width} ×{" "}
-                    {uploadResult.image_height} px). Silakan tinjau atau rapikan garis langsung pada <strong>Polygon Editor</strong> di bawah.
-                  </div>
-                </div>
-              )}
             </div>
 
             {uploadResult && activeCandidate && (
