@@ -286,12 +286,12 @@ function traceOuterBoundary(
 function simplifyParcelPolygon(
   pts: [number, number][],
   imgDiag: number,
-  edgeRatio: number = 0.036,
-  angleDeg: number = 15
+  edgeRatio: number = 0.020,
+  angleDeg: number = 12
 ): [number, number][] {
   if (pts.length <= 3) return pts;
 
-  const minEdge = Math.max(11, imgDiag * edgeRatio);
+  const minEdge = Math.max(6, imgDiag * edgeRatio);
   const merged: [number, number][] = [pts[0]];
   for (let i = 1; i < pts.length; i++) {
     const dx = pts[i][0] - merged[merged.length - 1][0];
@@ -635,7 +635,7 @@ export async function detectParcelFromClick(
       }
     }
 
-    if (!leaked && queue.length >= 40) {
+    if (!leaked && queue.length >= 25) {
       region = dilateMask(candidateRegion, w, h, rad);
       break;
     }
@@ -643,18 +643,26 @@ export async function detectParcelFromClick(
 
   if (!region) {
     throw new Error(
-      "Area terbuka (bocor keluar bidang). Coba klik di area putih lain di dalam kotak."
+      "Area terbuka (bocor keluar bidang). Coba klik di bagian dalam kotak yang tertutup garis."
     );
   }
 
-  const rawBoundary = traceOuterBoundary(region, w, h);
-  if (rawBoundary.length < 12) {
+  const regionMask = new Mask(w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (region[y * w + x]) regionMask.setBit(x, y, 1);
+    }
+  }
+  const filledRegion = regionMask.solidFill();
+  const extPts = filledRegion.getExternalContour();
+  const rawBoundary: [number, number][] = extPts.map((p) => [p.column, p.row]);
+  if (rawBoundary.length < 6) {
     throw new Error("Bidang terlalu kecil atau tidak valid.");
   }
 
   const peri = polygonPerimeter(rawBoundary);
-  const rawSimplified = douglasPeucker(rawBoundary, Math.max(3, peri * 0.01));
-  const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h));
+  const rawSimplified = douglasPeucker(rawBoundary, Math.max(3, peri * 0.012));
+  const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.020, 12);
   const snapped = snapPolygonToLines(simplified, barrier, w, h);
   return snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]);
 }
@@ -727,6 +735,47 @@ function convexHull2D(pts: [number, number][]): [number, number][] {
   lower.pop();
   upper.pop();
   return [...lower, ...upper];
+}
+
+function hasParcelNumberInside(
+  darkInk: Uint8Array,
+  mask: Uint8Array,
+  w: number,
+  h: number
+): boolean {
+  const inner = erodeMask(mask, w, h, Math.max(2, Math.round(Math.min(w, h) * 0.008)));
+  const visited = new Uint8Array(w * h);
+  let charCount = 0;
+  for (let start = 0; start < w * h; start++) {
+    if (!inner[start] || !darkInk[start] || visited[start]) continue;
+    const q = [start];
+    visited[start] = 1;
+    let minX = w, minY = h, maxX = 0, maxY = 0;
+    for (let qi = 0; qi < q.length; qi++) {
+      const idx = q[qi];
+      const x = idx % w;
+      const y = (idx - x) / w;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
+        if (n >= 0 && n < w * h && inner[n] && darkInk[n] && !visited[n]) {
+          if (Math.abs((n % w) - x) <= 1) {
+            visited[n] = 1;
+            q.push(n);
+          }
+        }
+      }
+    }
+    const bw = maxX - minX + 1;
+    const bh = maxY - minY + 1;
+    if (q.length >= 6 && q.length <= 300 && bw >= 2 && bw <= 26 && bh >= 4 && bh <= 30) {
+      charCount++;
+      if (charCount >= 4) return true;
+    }
+  }
+  return false;
 }
 
 function scorePerEdgeThickness(
@@ -941,13 +990,20 @@ export async function detectImageInBrowser(
       if (touches >= 3) continue;
 
       const compMask = new Uint8Array(imgArea);
-      for (const p of compPixels) compMask[p] = 1;
+      let yellowInside = 0;
+      for (const p of compPixels) {
+        compMask[p] = 1;
+        if (yMask[p]) yellowInside++;
+      }
+      // Reject solid-filled yellow building boxes (only hollow yellow-border parcels allowed)
+      if (yellowInside / Math.max(1, compPixels.length) > 0.42) continue;
+
       const rawBoundary = traceOuterBoundary(compMask, w, h);
       if (rawBoundary.length < 12) continue;
       const peri = polygonPerimeter(rawBoundary);
-      const rawSimplified = douglasPeucker(rawBoundary, Math.max(5, peri * 0.018));
+      const rawSimplified = douglasPeucker(rawBoundary, Math.max(3.5, peri * 0.014));
       if (rawSimplified.length < 3) continue;
-      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.036, 15);
+      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.020, 12);
       const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
       const polyArea = polygonArea(snapped);
       if (polyArea < imgArea * 0.015) continue;
@@ -1059,13 +1115,24 @@ export async function detectImageInBrowser(
       p.row + roi.origin.row,
     ]);
     const peri = polygonPerimeter(rawBoundary);
-    const rawSimplified = douglasPeucker(rawBoundary, Math.max(6, peri * 0.025));
+    const rawSimplified = douglasPeucker(rawBoundary, Math.max(4, peri * 0.015));
     if (rawSimplified.length < 3) continue;
 
-    const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.032, 14);
+    const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.020, 12);
     const snapped = snapPolygonToLines(simplified, thickOrYellow, w, h);
     const polyArea = polygonArea(snapped);
-    if (polyArea < imgArea * 0.015) continue;
+    if (polyArea < imgArea * 0.004) continue;
+    if (polyArea < imgArea * 0.015) {
+      const fMask = new Uint8Array(imgArea);
+      for (let ry = 0; ry < filledFrame.height; ry++) {
+        for (let rx = 0; rx < filledFrame.width; rx++) {
+          if (filledFrame.getBit(rx, ry)) {
+            fMask[(ry + roi.origin.row) * w + (rx + roi.origin.column)] = 1;
+          }
+        }
+      }
+      if (!hasParcelNumberInside(darkInk, fMask, w, h)) continue;
+    }
 
     const { minEdge, meanEdge } = scorePerEdgeThickness(
       snapped,
