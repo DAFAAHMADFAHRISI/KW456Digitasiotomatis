@@ -524,8 +524,8 @@ def _detect_thick_dark_parcels(
     img_area = float(h * w)
     img_diag = float((h * h + w * w) ** 0.5)
 
-    close_rad = max(2, int(round(min(h, w) * 0.007)))
-    closed = ndimage.binary_closing(thick_dark, structure=_disk_kernel(close_rad), iterations=2)
+    close_rad = max(1, int(round(min(h, w) * 0.004)))
+    closed = ndimage.binary_closing(thick_dark, structure=_disk_kernel(close_rad), iterations=1)
     filled = ndimage.binary_fill_holes(closed)
     hollow = filled & ~closed
 
@@ -589,6 +589,7 @@ def _detect_polygons_internal(rgb: np.ndarray) -> Tuple[List[DetectedCandidate],
     yellow_mask = (hue >= 15) & (hue <= 45) & (sat >= max(45, int(median_s + 22))) & (val >= 110)
 
     h, w = gray.shape
+    img_area = float(h * w)
     very_dark = gray < 105
     if min(h, w) < 600:
         thick_struct = np.ones((2, 2), dtype=bool)
@@ -596,7 +597,18 @@ def _detect_polygons_internal(rgb: np.ndarray) -> Tuple[List[DetectedCandidate],
         thick_struct = _disk_kernel(1)
     else:
         thick_struct = _disk_kernel(2)
-    thick_dark = ndimage.binary_opening(very_dark, structure=thick_struct)
+    thick_dark_raw = ndimage.binary_opening(very_dark, structure=thick_struct)
+
+    # Remove small isolated text components (e.g. "04843", "05711") so they never bridge & split a parcel
+    td_labels, td_n = ndimage.label(thick_dark_raw)
+    thick_dark = np.zeros_like(thick_dark_raw)
+    min_comp_px = max(40, int(img_area * 0.0015))
+    min_span = max(18, int(min(h, w) * 0.08))
+    for lbl in range(1, td_n + 1):
+        comp = td_labels == lbl
+        ys, xs = np.nonzero(comp)
+        if len(xs) >= min_comp_px or (int(xs.max() - xs.min()) >= min_span) or (int(ys.max() - ys.min()) >= min_span):
+            thick_dark |= comp
 
     candidates: List[DetectedCandidate] = []
     candidates.extend(_detect_yellow_parcels(rgb, gray, (hue, sat, val), thick_dark))
@@ -605,7 +617,34 @@ def _detect_polygons_internal(rgb: np.ndarray) -> Tuple[List[DetectedCandidate],
         candidates.extend(_detect_closed_interior_parcels(gray, yellow_mask, thick_dark))
 
     candidates.sort(key=lambda c: (c.priority_score, c.pixel_area), reverse=True)
-    candidates = candidates[:1]  # 1 map = 1 best parcel polygon
+
+    # Deduplicate overlapping candidates and keep all genuinely strong parcels (supports 1, 2, or more parcels)
+    deduped: List[DetectedCandidate] = []
+    for cand in candidates:
+        cand_poly = Polygon(cand.pixel_points)
+        if not cand_poly.is_valid or cand_poly.area <= 0:
+            continue
+        is_dup = False
+        for kept in deduped:
+            kept_poly = Polygon(kept.pixel_points)
+            inter_area = cand_poly.intersection(kept_poly).area
+            min_area = min(cand_poly.area, kept_poly.area)
+            if min_area > 0 and (inter_area / min_area) > 0.45:
+                is_dup = True
+                break
+        if not is_dup:
+            deduped.append(cand)
+
+    if deduped:
+        best_score = deduped[0].priority_score
+        # Keep top parcel plus any other parcel with strong border (>= 55% of best score)
+        candidates = [
+            c for idx, c in enumerate(deduped)
+            if idx == 0 or (c.priority_score >= best_score * 0.55 and c.priority_score >= 80.0)
+        ][:5]
+    else:
+        candidates = []
+
     for i, c in enumerate(candidates, start=1):
         c.index = i
 
