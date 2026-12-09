@@ -168,7 +168,7 @@ def _simplify_parcel_polygon(
     if len(pts) <= 3:
         return pts
 
-    min_edge = max(11.0, img_diag * 0.036)
+    min_edge = max(6.0, img_diag * 0.020)
     merged: List[Tuple[int, int]] = [pts[0]]
     for pt in pts[1:]:
         dx = pt[0] - merged[-1][0]
@@ -184,7 +184,7 @@ def _simplify_parcel_polygon(
     if len(merged) <= 3:
         return merged
 
-    cos_thresh = float(np.cos(np.radians(15.0)))
+    cos_thresh = float(np.cos(np.radians(12.0)))
     cleaned: List[Tuple[int, int]] = []
     n = len(merged)
     for i in range(n):
@@ -344,6 +344,23 @@ def _auto_enhance_for_detection(rgb: np.ndarray) -> np.ndarray:
     return enhanced
 
 
+def _has_parcel_number_inside(gray: np.ndarray, mask: np.ndarray) -> bool:
+    """Return True if the parcel interior contains ~5 digit-like dark ink characters (e.g. 04839, 03412)."""
+    h, w = gray.shape
+    inner = ndimage.binary_erosion(mask, structure=_disk_kernel(max(2, int(round(min(h, w) * 0.008)))))
+    ink = (gray < 130) & inner
+    lbl, n = ndimage.label(ink)
+    char_count = 0
+    for i in range(1, n + 1):
+        ys, xs = np.nonzero(lbl == i)
+        cnt = len(xs)
+        bw = int(xs.max() - xs.min() + 1)
+        bh = int(ys.max() - ys.min() + 1)
+        if 6 <= cnt <= 300 and 2 <= bw <= 26 and 4 <= bh <= 30:
+            char_count += 1
+    return char_count >= 4
+
+
 def _build_candidate(
     mask: np.ndarray,
     gray: np.ndarray,
@@ -362,7 +379,9 @@ def _build_candidate(
     poly_raw = Polygon(raw_boundary)
     area = float(poly_raw.area)
     peri = float(poly_raw.length)
-    if area < img_area * 0.015 or area > img_area * 0.75 or peri <= 0:
+    if area < img_area * 0.004 or area > img_area * 0.75 or peri <= 0:
+        return None
+    if area < img_area * 0.015 and not _has_parcel_number_inside(gray, mask):
         return None
 
     simplified_dp = _douglas_peucker(raw_boundary, max(3.5, peri * eps_ratio))
@@ -375,7 +394,7 @@ def _build_candidate(
         return None
 
     poly_final = Polygon(pts)
-    if not poly_final.is_valid or poly_final.area < img_area * 0.015:
+    if not poly_final.is_valid or poly_final.area < img_area * 0.004:
         return None
 
     h, w = gray.shape
@@ -384,6 +403,11 @@ def _build_candidate(
     ero = ndimage.binary_erosion(mask, structure=_disk_kernel(band_r))
     band = dil & ~ero
     band_px = max(1.0, float(np.count_nonzero(band)))
+
+    # Reject solid-yellow-filled building symbols (hollow land parcels have < 25% yellow inside)
+    ero_px = max(1.0, float(np.count_nonzero(ero)))
+    if float(np.count_nonzero(yellow_mask & ero)) / ero_px > 0.25:
+        return None
 
     yellow_ratio = float(np.count_nonzero(yellow_mask & band)) / band_px
     thick_ratio = float(np.count_nonzero(thick_dark & band)) / band_px
@@ -468,13 +492,20 @@ def _detect_yellow_parcels(
         for lbl in range(1, n_comp + 1):
             comp = labels == lbl
             ys, xs = np.nonzero(comp)
-            if len(xs) < img_area * 0.015:
+            if len(xs) < img_area * 0.010:
                 continue
+            # Reject solid-filled yellow building boxes (hollow parcels have < 40% yellow inside)
+            inner_e = ndimage.binary_erosion(comp, structure=_disk_kernel(max(2, k_rad)))
+            inner_px = float(np.count_nonzero(inner_e))
+            if inner_px > 20:
+                inner_yellow_ratio = float(np.count_nonzero(ymask & inner_e)) / inner_px
+                if inner_yellow_ratio > 0.40:
+                    continue
             bx, by, bx2, by2 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
             touches = int(bx <= 2) + int(by <= 2) + int(bx2 >= w - 3) + int(by2 >= h - 3)
             if touches >= 3:
                 continue
-            cand = _build_candidate(comp, gray, ymask, thick_dark, img_area, img_diag, eps_ratio=0.018, base_bonus=25.0)
+            cand = _build_candidate(comp, gray, ymask, thick_dark, img_area, img_diag, eps_ratio=0.014, base_bonus=25.0)
             if cand is not None:
                 results.append(cand)
         if not results:
@@ -541,7 +572,7 @@ def _detect_thick_dark_parcels(
         smooth_rad = max(6, int(round(min(h, w) * 0.030)))
         comp_solid = ndimage.binary_closing(comp_solid, structure=_disk_kernel(smooth_rad))
         cand = _build_candidate(
-            comp_solid, gray, yellow_mask, thick_dark, img_area, img_diag, eps_ratio=0.025, base_bonus=120.0
+            comp_solid, gray, yellow_mask, thick_dark, img_area, img_diag, eps_ratio=0.015, base_bonus=120.0
         )
         if cand is not None:
             results.append(cand)
@@ -614,7 +645,10 @@ def _detect_polygons_internal(rgb: np.ndarray) -> Tuple[List[DetectedCandidate],
     candidates.extend(_detect_yellow_parcels(rgb, gray, (hue, sat, val), thick_dark))
     candidates.extend(_detect_thick_dark_parcels(gray, yellow_mask, thick_dark))
     if not candidates:
-        candidates.extend(_detect_closed_interior_parcels(gray, yellow_mask, thick_dark))
+        # Only accept closed interior parcels that actually have a visible yellow or dark border
+        for c in _detect_closed_interior_parcels(gray, yellow_mask, thick_dark):
+            if c.priority_score >= 15.0:
+                candidates.append(c)
 
     candidates.sort(key=lambda c: (c.priority_score, c.pixel_area), reverse=True)
 
