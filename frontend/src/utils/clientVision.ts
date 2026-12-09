@@ -1,3 +1,4 @@
+import { Mask, fromMask } from "image-js";
 import type {
   DetectedObjectItem,
   GeoJSONGeometry,
@@ -1016,54 +1017,52 @@ export async function detectImageInBrowser(
     if (allCandidates.length > 0) break;
   }
 
-  // 2. Thick dark border detection (e.g. parcel 05709 / 05711) with net-zero closing (1px dilate + 1px erode)
-  const sealedThick = erodeMask(dilateMask(thickDark, w, h, 1), w, h, 1);
-  const filledThick = fillClosedLoops(sealedThick, w, h);
-  const smoothRad = Math.max(6, Math.round(Math.min(w, h) * 0.030));
+  // 2. Thick dark border detection via image-js ROI separation + solidFill()
+  //    Each connected outer frame is its own ROI, so disconnected internal text ("04843", "05711")
+  //    can NEVER split the parcel in half!
   const thickOrYellow = new Uint8Array(imgArea);
   for (let i = 0; i < imgArea; i++) {
     if (thickDark[i] || yellowMaskGlobal[i]) thickOrYellow[i] = 1;
   }
 
-  const visitedT = new Uint8Array(imgArea);
-  for (let start = 0; start < imgArea; start++) {
-    if (!filledThick[start] || visitedT[start]) continue;
-    const queue = [start];
-    visitedT[start] = 1;
-    const compPixels: number[] = [];
-    let minX = w, minY = h, maxX = 0, maxY = 0;
-    for (let q = 0; q < queue.length; q++) {
-      const idx = queue[q];
-      compPixels.push(idx);
-      const x = idx % w;
-      const y = (idx - x) / w;
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-      for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
-        if (n >= 0 && n < imgArea && filledThick[n] && !visitedT[n]) {
-          if (Math.abs((n % w) - x) <= 1) {
-            visitedT[n] = 1;
-            queue.push(n);
-          }
-        }
-      }
+  const thickMaskIjs = new Mask(w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (thickDark[y * w + x]) thickMaskIjs.setBit(x, y, 1);
     }
-    const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
-    if (bboxArea < imgArea * 0.015 || bboxArea > imgArea * 0.70) continue;
+  }
+  const thickRois = fromMask(thickMaskIjs).getRois({ kind: "white" });
+  for (const roi of thickRois) {
+    const bboxArea = roi.width * roi.height;
+    if (bboxArea < imgArea * 0.015 || bboxArea > imgArea * 0.78) continue;
 
-    const compMask = new Uint8Array(imgArea);
-    for (const p of compPixels) compMask[p] = 1;
-    const smoothedMask = erodeMask(dilateMask(compMask, w, h, smoothRad), w, h, smoothRad);
-    const rawBoundary = traceOuterBoundary(smoothedMask, w, h);
-    if (rawBoundary.length < 12) continue;
+    // Close tiny 1px corner gaps ONLY on this isolated outer frame, then solidFill() its interior
+    const frameMask = roi.getMask();
+    const closedFrame = frameMask.close({
+      kernel: [
+        [1, 1, 1],
+        [1, 1, 1],
+        [1, 1, 1],
+      ],
+    });
+    const filledFrame = closedFrame.solidFill();
+    // Skip if solidFill didn't fill a real hollow interior (i.e. not a closed loop)
+    if (filledFrame.getNbNonZeroPixels() <= closedFrame.getNbNonZeroPixels() * 1.15) {
+      continue;
+    }
 
+    const extPts = filledFrame.getExternalContour();
+    if (extPts.length < 12) continue;
+
+    const rawBoundary: [number, number][] = extPts.map((p) => [
+      p.column + roi.origin.column,
+      p.row + roi.origin.row,
+    ]);
     const peri = polygonPerimeter(rawBoundary);
     const rawSimplified = douglasPeucker(rawBoundary, Math.max(6, peri * 0.025));
     if (rawSimplified.length < 3) continue;
 
-    const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.025, 12);
+    const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.032, 14);
     const snapped = snapPolygonToLines(simplified, thickOrYellow, w, h);
     const polyArea = polygonArea(snapped);
     if (polyArea < imgArea * 0.015) continue;
