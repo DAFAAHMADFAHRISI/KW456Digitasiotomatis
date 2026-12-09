@@ -943,9 +943,8 @@ export async function detectImageInBrowser(
     if (allCandidates.length > 0) break;
   }
 
-  // 2. Thick dark border detection (e.g. parcel 05709) with text-dent smoothing
-  const closeRad = Math.max(1, Math.round(Math.min(w, h) * 0.005));
-  const sealedThick = dilateMask(thickDark, w, h, closeRad);
+  // 2. Thick dark border detection (e.g. parcel 05709 / 05711) with true closing so internal text never splits interior
+  const sealedThick = erodeMask(dilateMask(thickDark, w, h, 2), w, h, 1);
   const filledThick = fillClosedLoops(sealedThick, w, h);
   const smoothRad = Math.max(6, Math.round(Math.min(w, h) * 0.030));
   const thickOrYellow = new Uint8Array(imgArea);
