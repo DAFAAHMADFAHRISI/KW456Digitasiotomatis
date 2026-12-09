@@ -31,33 +31,24 @@ function dilateMask(
   h: number,
   radius: number
 ): Uint8Array {
-  const r = Math.max(0, Math.round(radius));
-  if (r === 0) return new Uint8Array(src);
-  const horiz = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    let sum = 0;
-    const initEnd = Math.min(w - 1, r);
-    for (let x = 0; x <= initEnd; x++) sum += src[row + x];
-    for (let x = 0; x < w; x++) {
-      if (sum > 0) horiz[row + x] = 1;
-      const outX = x - r;
-      const inX = x + r + 1;
-      if (outX >= 0) sum -= src[row + outX];
-      if (inX < w) sum += src[row + inX];
-    }
-  }
   const out = new Uint8Array(w * h);
-  for (let x = 0; x < w; x++) {
-    let sum = 0;
-    const initEnd = Math.min(h - 1, r);
-    for (let y = 0; y <= initEnd; y++) sum += horiz[y * w + x];
-    for (let y = 0; y < h; y++) {
-      if (sum > 0) out[y * w + x] = 1;
-      const outY = y - r;
-      const inY = y + r + 1;
-      if (outY >= 0) sum -= horiz[outY * w + x];
-      if (inY < h) sum += horiz[inY * w + x];
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(h - 1, y + radius);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(w - 1, x + radius);
+      let hit = 0;
+      for (let yy = y0; yy <= y1 && !hit; yy++) {
+        const row = yy * w;
+        for (let xx = x0; xx <= x1; xx++) {
+          if (src[row + xx]) {
+            hit = 1;
+            break;
+          }
+        }
+      }
+      out[y * w + x] = hit;
     }
   }
   return out;
@@ -133,117 +124,27 @@ function erodeMask(
   h: number,
   radius: number
 ): Uint8Array {
-  const r = Math.max(0, Math.round(radius));
-  if (r === 0) return new Uint8Array(src);
-  const horiz = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    let zeros = 0;
-    const initEnd = Math.min(w - 1, r);
-    for (let x = 0; x <= initEnd; x++) {
-      if (!src[row + x]) zeros++;
-    }
-    for (let x = 0; x < w; x++) {
-      if (zeros === 0) horiz[row + x] = 1;
-      const outX = x - r;
-      const inX = x + r + 1;
-      if (outX >= 0 && !src[row + outX]) zeros--;
-      if (inX < w && !src[row + inX]) zeros++;
-    }
-  }
   const out = new Uint8Array(w * h);
-  for (let x = 0; x < w; x++) {
-    let zeros = 0;
-    const initEnd = Math.min(h - 1, r);
-    for (let y = 0; y <= initEnd; y++) {
-      if (!horiz[y * w + x]) zeros++;
-    }
-    for (let y = 0; y < h; y++) {
-      if (zeros === 0) out[y * w + x] = 1;
-      const outY = y - r;
-      const inY = y + r + 1;
-      if (outY >= 0 && !horiz[outY * w + x]) zeros--;
-      if (inY < h && !horiz[inY * w + x]) zeros++;
-    }
-  }
-  return out;
-}
-
-function boxMean(
-  src: Float32Array,
-  w: number,
-  h: number,
-  radius: number
-): Float32Array {
-  const horiz = new Float32Array(w * h);
   for (let y = 0; y < h; y++) {
-    const row = y * w;
-    let sum = 0;
-    let cnt = 0;
-    const initEnd = Math.min(w - 1, radius);
-    for (let x = 0; x <= initEnd; x++) {
-      sum += src[row + x];
-      cnt++;
-    }
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(h - 1, y + radius);
     for (let x = 0; x < w; x++) {
-      horiz[row + x] = sum / Math.max(1, cnt);
-      const outX = x - radius;
-      const inX = x + radius + 1;
-      if (outX >= 0) {
-        sum -= src[row + outX];
-        cnt--;
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(w - 1, x + radius);
+      let all = 1;
+      for (let yy = y0; yy <= y1 && all; yy++) {
+        const row = yy * w;
+        for (let xx = x0; xx <= x1; xx++) {
+          if (!src[row + xx]) {
+            all = 0;
+            break;
+          }
+        }
       }
-      if (inX < w) {
-        sum += src[row + inX];
-        cnt++;
-      }
-    }
-  }
-  const out = new Float32Array(w * h);
-  for (let x = 0; x < w; x++) {
-    let sum = 0;
-    let cnt = 0;
-    const initEnd = Math.min(h - 1, radius);
-    for (let y = 0; y <= initEnd; y++) {
-      sum += horiz[y * w + x];
-      cnt++;
-    }
-    for (let y = 0; y < h; y++) {
-      out[y * w + x] = sum / Math.max(1, cnt);
-      const outY = y - radius;
-      const inY = y + radius + 1;
-      if (outY >= 0) {
-        sum -= horiz[outY * w + x];
-        cnt--;
-      }
-      if (inY < h) {
-        sum += horiz[inY * w + x];
-        cnt++;
-      }
+      out[y * w + x] = all;
     }
   }
   return out;
-}
-
-function isSimplePolygon(pts: [number, number][]): boolean {
-  const n = pts.length;
-  if (n < 3) return false;
-  if (polygonArea(pts) < 1) return false;
-  const ccw = (a: [number, number], b: [number, number], c: [number, number]) =>
-    (c[1] - a[1]) * (b[0] - a[0]) > (b[1] - a[1]) * (c[0] - a[0]);
-  for (let i = 0; i < n; i++) {
-    const a1 = pts[i];
-    const a2 = pts[(i + 1) % n];
-    for (let j = i + 2; j < n; j++) {
-      if (i === 0 && j === n - 1) continue;
-      const b1 = pts[j];
-      const b2 = pts[(j + 1) % n];
-      if (ccw(a1, b1, b2) !== ccw(a2, b1, b2) && ccw(a1, a2, b1) !== ccw(a1, a2, b2)) {
-        return false;
-      }
-    }
-  }
-  return true;
 }
 
 function rdpOpen(
@@ -355,7 +256,7 @@ function traceOuterBoundary(
   const boundary: [number, number][] = [];
   let cx = startX;
   let cy = startY;
-  let dir = 2;
+  let dir = 0;
   const maxSteps = w * h * 2;
 
   for (let step = 0; step < maxSteps; step++) {
@@ -367,15 +268,6 @@ function traceOuterBoundary(
       const nx = cx + dirs[d][0];
       const ny = cy + dirs[d][1];
       if (nx >= 0 && nx < w && ny >= 0 && ny < h && compMask[ny * w + nx]) {
-        if (
-          boundary.length > 2 &&
-          cx === startX &&
-          cy === startY &&
-          nx === boundary[1][0] &&
-          ny === boundary[1][1]
-        ) {
-          return boundary;
-        }
         cx = nx;
         cy = ny;
         dir = d;
@@ -383,7 +275,7 @@ function traceOuterBoundary(
         break;
       }
     }
-    if (!found) {
+    if (!found || (cx === startX && cy === startY && boundary.length > 4)) {
       break;
     }
   }
@@ -393,12 +285,12 @@ function traceOuterBoundary(
 function simplifyParcelPolygon(
   pts: [number, number][],
   imgDiag: number,
-  edgeRatio: number = 0.032,
-  angleDeg: number = 16
+  edgeRatio: number = 0.036,
+  angleDeg: number = 15
 ): [number, number][] {
   if (pts.length <= 3) return pts;
 
-  const minEdge = Math.max(7, imgDiag * edgeRatio);
+  const minEdge = Math.max(11, imgDiag * edgeRatio);
   const merged: [number, number][] = [pts[0]];
   for (let i = 1; i < pts.length; i++) {
     const dx = pts[i][0] - merged[merged.length - 1][0];
@@ -498,31 +390,26 @@ function fitLinePca(
 
 function intersectLines(
   l1: [number, number, number],
-  l2: [number, number, number],
-  minDet: number = 0.08
+  l2: [number, number, number]
 ): [number, number] | null {
   const [a1, b1, c1] = l1;
   const [a2, b2, c2] = l2;
   const det = a1 * b2 - a2 * b1;
-  if (Math.abs(det) < minDet) return null;
+  if (Math.abs(det) < 1e-4) return null;
   return [(b1 * c2 - b2 * c1) / det, (c1 * a2 - c2 * a1) / det];
 }
 
 function snapPolygonToLines(
   pts: [number, number][],
-  primaryMask: Uint8Array,
+  boundaryMask: Uint8Array,
   w: number,
-  h: number,
-  fallbackMask?: Uint8Array,
-  tightMode: boolean = false
+  h: number
 ): [number, number][] {
   const n = pts.length;
   if (n < 3) return pts;
 
   const diag = Math.hypot(w, h);
-  const corridor = tightMode ? Math.max(5, Math.round(diag * 0.007)) : Math.max(6, Math.round(diag * 0.012));
-  const maxShift = tightMode ? Math.max(8, diag * 0.018) : Math.max(12, diag * 0.03);
-  const masksToTry = fallbackMask ? [primaryMask, fallbackMask] : [primaryMask];
+  const corridor = Math.max(6, Math.round(diag * 0.012));
   const lines: ([number, number, number] | null)[] = [];
 
   for (let i = 0; i < n; i++) {
@@ -531,16 +418,15 @@ function snapPolygonToLines(
     const ex = p2[0] - p1[0];
     const ey = p2[1] - p1[1];
     const edgeLen = Math.hypot(ex, ey);
-    if (edgeLen < 8) {
+    if (edgeLen < 12) {
       lines.push(null);
       continue;
     }
 
-    const trim = Math.min(0.18, 5 / edgeLen);
-    const sx1 = p1[0] + trim * ex;
-    const sy1 = p1[1] + trim * ey;
-    const sx2 = p1[0] + (1 - trim) * ex;
-    const sy2 = p1[1] + (1 - trim) * ey;
+    const sx1 = p1[0] + 0.12 * ex;
+    const sy1 = p1[1] + 0.12 * ey;
+    const sx2 = p1[0] + 0.88 * ex;
+    const sy2 = p1[1] + 0.88 * ey;
     const segX = sx2 - sx1;
     const segY = sy2 - sy1;
     const segLen = Math.hypot(segX, segY) || 1;
@@ -551,29 +437,25 @@ function snapPolygonToLines(
     const y0 = Math.max(0, Math.floor(Math.min(sy1, sy2) - corridor));
     const y1 = Math.min(h - 1, Math.ceil(Math.max(sy1, sy2) + corridor));
 
-    let fitted: [number, number, number] | null = null;
-    for (const mask of masksToTry) {
-      const inCorridor: [number, number][] = [];
-      for (let yy = y0; yy <= y1; yy++) {
-        const row = yy * w;
-        for (let xx = x0; xx <= x1; xx++) {
-          if (!mask[row + xx]) continue;
-          const dx = xx - sx1;
-          const dy = yy - sy1;
-          const t = (dx * segX + dy * segY) / segLen2;
-          if (t < 0 || t > 1) continue;
-          const perp = Math.abs(dx * segY - dy * segX) / segLen;
-          if (perp <= corridor) {
-            inCorridor.push([xx, yy]);
-          }
+    const inCorridor: [number, number][] = [];
+    for (let yy = y0; yy <= y1; yy++) {
+      const row = yy * w;
+      for (let xx = x0; xx <= x1; xx++) {
+        if (!boundaryMask[row + xx]) continue;
+        const dx = xx - sx1;
+        const dy = yy - sy1;
+        const t = (dx * segX + dy * segY) / segLen2;
+        if (t < 0 || t > 1) continue;
+        const perp = Math.abs(dx * segY - dy * segX) / segLen;
+        if (perp <= corridor) {
+          inCorridor.push([xx, yy]);
         }
       }
-      fitted = fitLinePca(inCorridor);
-      if (fitted) break;
     }
-    lines.push(fitted);
+    lines.push(fitLinePca(inCorridor));
   }
 
+  const maxShift = Math.max(12, diag * 0.03);
   const snapped: [number, number][] = [];
   for (let i = 0; i < n; i++) {
     const lPrev = lines[(i - 1 + n) % n];
@@ -600,63 +482,23 @@ function autoEnhanceImageData(
   w: number,
   h: number
 ): void {
-  const lumHist = new Uint32Array(256);
   let sum = 0;
   let count = 0;
-  for (let i = 0; i < w * h; i += 2) {
-    const l = Math.max(
-      0,
-      Math.min(255, Math.round(0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2]))
-    );
-    lumHist[l]++;
-    sum += l;
+  for (let i = 0; i < w * h; i += 4) {
+    sum += 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
     count++;
   }
   const meanLum = sum / Math.max(1, count);
 
-  const pct = (q: number) => {
-    const target = count * q;
-    let acc = 0;
-    for (let v = 0; v < 256; v++) {
-      acc += lumHist[v];
-      if (acc >= target) return v;
-    }
-    return 255;
-  };
-  const p2 = pct(0.02);
-  const p50 = pct(0.5);
-  const p95 = pct(0.95);
-  const p98 = pct(0.98);
+  // Only brighten genuinely dark scans; never stretch normal/cream paper (would create false yellow)
+  if (meanLum >= 115) return;
 
-  if (meanLum < 115) {
-    const scale = 255 / Math.max(1, p98 - p2);
-    const gamma = Math.max(0.55, Math.min(0.85, meanLum / 165));
-    for (let i = 0; i < w * h; i++) {
-      const idx = i * 4;
-      for (let c = 0; c < 3; c++) {
-        const s = Math.max(0, Math.min(255, (data[idx + c] - p2) * scale));
-        data[idx + c] = Math.round(Math.pow(s / 255, gamma) * 255);
-      }
-    }
-    return;
-  }
-
-  // Bright / genuinely washed-out low-contrast scan
-  if (p95 - p2 < 40 && p50 > 225) {
-    const lo = Math.max(0, p2 - 15);
-    const hi = Math.max(lo + 1, p98);
-    const scale = Math.min(2.8, 255 / (hi - lo));
-    for (let i = 0; i < w * h; i++) {
-      const idx = i * 4;
-      const r = data[idx];
-      const g = data[idx + 1];
-      const b = data[idx + 2];
-      const gray = 0.299 * r + 0.587 * g + 0.114 * b;
-      const newGray = Math.max(0, Math.min(255, 255 - (hi - gray) * scale));
-      data[idx] = Math.max(0, Math.min(255, Math.round(newGray + (r - gray) * 1.35)));
-      data[idx + 1] = Math.max(0, Math.min(255, Math.round(newGray + (g - gray) * 1.35)));
-      data[idx + 2] = Math.max(0, Math.min(255, Math.round(newGray + (b - gray) * 1.35)));
-    }
+  const gamma = Math.max(0.55, Math.min(0.8, meanLum / 150));
+  for (let i = 0; i < w * h; i++) {
+    const idx = i * 4;
+    data[idx] = Math.round(Math.pow(data[idx] / 255, gamma) * 255);
+    data[idx + 1] = Math.round(Math.pow(data[idx + 1] / 255, gamma) * 255);
+    data[idx + 2] = Math.round(Math.pow(data[idx + 2] / 255, gamma) * 255);
   }
 }
 
@@ -675,7 +517,7 @@ export async function detectParcelFromClick(
 
   const origW = img.naturalWidth;
   const origH = img.naturalHeight;
-  const maxDim = 1200;
+  const maxDim = 800;
   const scale = Math.min(1, maxDim / Math.max(origW, origH));
   const w = Math.max(1, Math.round(origW * scale));
   const h = Math.max(1, Math.round(origH * scale));
@@ -688,29 +530,27 @@ export async function detectParcelFromClick(
   const { data } = ctx.getImageData(0, 0, w, h);
   autoEnhanceImageData(data, w, h);
 
-  const imgArea = w * h;
-  const lums = new Float32Array(imgArea);
-  const darkLine = new Uint8Array(imgArea);
-  const barrier = new Uint8Array(imgArea);
-  for (let i = 0; i < imgArea; i++) {
+  // Estimate paper background luminance so faint grey/red/yellow lines are caught
+  const lumSamples: number[] = [];
+  for (let i = 0; i < w * h; i += 8) {
     const r = data[i * 4];
     const g = data[i * 4 + 1];
     const b = data[i * 4 + 2];
-    lums[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    lumSamples.push(0.299 * r + 0.587 * g + 0.114 * b);
   }
-  const localBg = boxMean(lums, w, h, 12);
-  for (let i = 0; i < imgArea; i++) {
+  lumSamples.sort((a, b) => a - b);
+  const bgLum = lumSamples[Math.floor(lumSamples.length * 0.75)] || 245;
+  const lineLumThresh = Math.min(225, bgLum - 20);
+
+  const barrier = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
     const r = data[i * 4];
     const g = data[i * 4 + 1];
     const b = data[i * 4 + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     const [hh, ss, vv] = rgbToHsv(r, g, b);
-    const yv = Math.min(r, g) - b;
-    const isColoredLine = ss >= 22 && vv >= 90 && ((hh >= 12 && hh <= 54 && yv >= 12) || hh <= 12 || hh >= 160);
-    const isBrightYellow = hh >= 14 && hh <= 54 && ss >= 30 && vv >= 145 && yv >= 12;
-    if ((lums[i] < localBg[i] - 11 && !isBrightYellow) || lums[i] < 125) {
-      darkLine[i] = 1;
-    }
-    if (darkLine[i] || isColoredLine) {
+    const isColoredLine = ss >= 20 && vv >= 90 && (hh >= 12 && hh <= 50 || hh <= 12 || hh >= 160);
+    if (lum < lineLumThresh || isColoredLine) {
       barrier[i] = 1;
     }
   }
@@ -718,14 +558,14 @@ export async function detectParcelFromClick(
   const sx = Math.max(0, Math.min(w - 1, Math.round(clickX * scale)));
   const sy = Math.max(0, Math.min(h - 1, Math.round(clickY * scale)));
   const startIdx = sy * w + sx;
-  const maxRegion = Math.floor(imgArea * 0.65);
+  const maxRegion = Math.floor(w * h * 0.65);
 
   let region: Uint8Array | null = null;
-  for (const rad of [2, 3, 5, 7]) {
+  for (const rad of [2, 3, 5]) {
     const sealed = dilateMask(barrier, w, h, rad);
     if (sealed[startIdx]) continue;
 
-    const candidateRegion = new Uint8Array(imgArea);
+    const candidateRegion = new Uint8Array(w * h);
     const queue = [startIdx];
     candidateRegion[startIdx] = 1;
     let leaked = false;
@@ -749,21 +589,21 @@ export async function detectParcelFromClick(
         candidateRegion[idx - w] = 1;
         queue.push(idx - w);
       }
-      if (idx + w < imgArea && !sealed[idx + w] && !candidateRegion[idx + w]) {
+      if (idx + w < w * h && !sealed[idx + w] && !candidateRegion[idx + w]) {
         candidateRegion[idx + w] = 1;
         queue.push(idx + w);
       }
     }
 
     if (!leaked && queue.length >= 40) {
-      region = growAcrossYellowToDark(candidateRegion, darkLine, w, h);
+      region = dilateMask(candidateRegion, w, h, rad);
       break;
     }
   }
 
   if (!region) {
     throw new Error(
-      "Area terbuka (bocor keluar bidang). Coba klik di area lain di dalam bidang atau gunakan Klik Titik Manual."
+      "Area terbuka (bocor keluar bidang). Coba klik di area putih lain di dalam kotak."
     );
   }
 
@@ -773,14 +613,10 @@ export async function detectParcelFromClick(
   }
 
   const peri = polygonPerimeter(rawBoundary);
-  const eps = Math.max(2.5, Math.min(6.5, peri * 0.003));
-  const dp = douglasPeucker(rawBoundary, eps);
-  const imgDiag = Math.hypot(w, h);
-  const simplified = simplifyParcelPolygon(dp, imgDiag, 0.011, 11);
-  const snapped = snapPolygonToLines(simplified, darkLine, w, h, barrier, true);
-  const cleaned = simplifyParcelPolygon(snapped, imgDiag, 0.012, 12);
-  const finalPts = cleaned.length >= 3 && isSimplePolygon(cleaned) ? cleaned : snapped;
-  return finalPts.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]);
+  const rawSimplified = douglasPeucker(rawBoundary, Math.max(3, peri * 0.01));
+  const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h));
+  const snapped = snapPolygonToLines(simplified, barrier, w, h);
+  return snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]);
 }
 
 function pixelsToGeojson(
@@ -902,170 +738,6 @@ function scorePerEdgeThickness(
   };
 }
 
-function removeSmallComponents8(
-  mask: Uint8Array,
-  w: number,
-  h: number,
-  minSize: number
-): Uint8Array {
-  const imgArea = w * h;
-  const out = new Uint8Array(imgArea);
-  const visited = new Uint8Array(imgArea);
-  const dirs = [-1, 1, -w, w, -w - 1, -w + 1, w - 1, w + 1];
-  for (let start = 0; start < imgArea; start++) {
-    if (!mask[start] || visited[start]) continue;
-    const queue = [start];
-    visited[start] = 1;
-    for (let q = 0; q < queue.length; q++) {
-      const idx = queue[q];
-      const x = idx % w;
-      for (const d of dirs) {
-        const n = idx + d;
-        if (n >= 0 && n < imgArea && mask[n] && !visited[n]) {
-          if (Math.abs((n % w) - x) <= 1) {
-            visited[n] = 1;
-            queue.push(n);
-          }
-        }
-      }
-    }
-    if (queue.length >= minSize) {
-      for (const p of queue) out[p] = 1;
-    }
-  }
-  return out;
-}
-
-function growAcrossYellowToDark(
-  compMask: Uint8Array,
-  darkLine: Uint8Array,
-  w: number,
-  h: number
-): Uint8Array {
-  const maxGrow = Math.max(9, Math.round(Math.min(w, h) * 0.020));
-  const envelope = dilateMask(compMask, w, h, maxGrow);
-  let rimTotal = 0;
-  let rimDark = 0;
-  const imgArea = w * h;
-  for (let i = 0; i < imgArea; i++) {
-    if (envelope[i] && !compMask[i]) {
-      rimTotal++;
-      if (darkLine[i]) rimDark++;
-    }
-  }
-  if (rimTotal === 0 || rimDark / rimTotal < 0.02) {
-    return compMask;
-  }
-
-  const stopWall = dilateMask(darkLine, w, h, 1);
-
-  // Bounded BFS expansion from compMask pixels outward until blocked by stopWall or envelope
-  const grown = new Uint8Array(compMask);
-  const queue: number[] = [];
-  for (let i = 0; i < imgArea; i++) {
-    if (grown[i]) queue.push(i);
-  }
-  for (let q = 0; q < queue.length; q++) {
-    const idx = queue[q];
-    const x = idx % w;
-    for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
-      if (n < 0 || n >= imgArea) continue;
-      if (Math.abs((n % w) - x) > 1) continue;
-      if (!grown[n] && envelope[n] && !stopWall[n]) {
-        grown[n] = 1;
-        queue.push(n);
-      }
-    }
-  }
-
-  // Step 1 px onto dark_line center and seal tiny internal pinholes
-  const onLine = dilateMask(grown, w, h, 1);
-  for (let i = 0; i < imgArea; i++) {
-    if (!envelope[i]) onLine[i] = 0;
-  }
-  const exterior = fillClosedLoops(onLine, w, h);
-  for (let i = 0; i < imgArea; i++) {
-    if (exterior[i]) onLine[i] = 1;
-  }
-  return onLine;
-}
-
-function scoreInnerYellowWall(
-  pts: [number, number][],
-  darkLine: Uint8Array,
-  yellowWall: Uint8Array,
-  w: number,
-  h: number
-): { innerYelMean: number; innerYelFrac: number; outerDarkMean: number; outerDarkMin: number } {
-  const n = pts.length;
-  if (n < 3) {
-    return { innerYelMean: 0, innerYelFrac: 0, outerDarkMean: 0, outerDarkMin: 0 };
-  }
-  let signedArea = 0;
-  for (let i = 0; i < n; i++) {
-    const [x1, y1] = pts[i];
-    const [x2, y2] = pts[(i + 1) % n];
-    signedArea += x1 * y2 - x2 * y1;
-  }
-  const inSign = signedArea >= 0 ? 1 : -1;
-  const maxInDepth = Math.max(10, Math.min(18, Math.round(Math.min(w, h) * 0.025)));
-
-  const yelEdges: number[] = [];
-  const darkEdges: number[] = [];
-  for (let i = 0; i < n; i++) {
-    const [x1, y1] = pts[i];
-    const [x2, y2] = pts[(i + 1) % n];
-    const elen = Math.hypot(x2 - x1, y2 - y1);
-    if (elen < 8) continue;
-    const ux = (x2 - x1) / elen;
-    const uy = (y2 - y1) / elen;
-    const nx = -uy * inSign;
-    const ny = ux * inSign;
-    const samples = Math.max(8, Math.floor(elen / 4));
-    let yh = 0;
-    let dh = 0;
-    for (let s = 1; s < samples; s++) {
-      const t = s / samples;
-      const sx = x1 + t * (x2 - x1);
-      const sy = y1 + t * (y2 - y1);
-      let dHit = false;
-      for (let k = -4; k <= 4; k++) {
-        const px = Math.round(sx + k * nx);
-        const py = Math.round(sy + k * ny);
-        if (px >= 0 && px < w && py >= 0 && py < h && darkLine[py * w + px]) {
-          dHit = true;
-          break;
-        }
-      }
-      if (dHit) dh++;
-
-      let yHit = false;
-      for (let k = 1; k <= maxInDepth; k++) {
-        const px = Math.round(sx + k * nx);
-        const py = Math.round(sy + k * ny);
-        if (px >= 0 && px < w && py >= 0 && py < h && yellowWall[py * w + px]) {
-          yHit = true;
-          break;
-        }
-      }
-      if (yHit) yh++;
-    }
-    const denom = Math.max(1, samples - 1);
-    yelEdges.push(yh / denom);
-    darkEdges.push(dh / denom);
-  }
-
-  if (yelEdges.length === 0) {
-    return { innerYelMean: 0, innerYelFrac: 0, outerDarkMean: 0, outerDarkMin: 0 };
-  }
-  return {
-    innerYelMean: yelEdges.reduce((a, b) => a + b, 0) / yelEdges.length,
-    innerYelFrac: yelEdges.filter((v) => v >= 0.22).length / yelEdges.length,
-    outerDarkMean: darkEdges.reduce((a, b) => a + b, 0) / darkEdges.length,
-    outerDarkMin: Math.min(...darkEdges),
-  };
-}
-
 export async function detectImageInBrowser(
   file: File,
   metersPerPixel: number
@@ -1081,7 +753,7 @@ export async function detectImageInBrowser(
   const origW = img.naturalWidth;
   const origH = img.naturalHeight;
 
-  const maxDim = 1400;
+  const maxDim = 900;
   const scale = Math.min(1, maxDim / Math.max(origW, origH));
   const w = Math.max(1, Math.round(origW * scale));
   const h = Math.max(1, Math.round(origH * scale));
@@ -1095,22 +767,15 @@ export async function detectImageInBrowser(
   autoEnhanceImageData(data, w, h);
 
   const imgArea = w * h;
-  const imgDiag = Math.hypot(w, h);
   const sats = new Uint8Array(imgArea);
   const hues = new Float32Array(imgArea);
   const vals = new Float32Array(imgArea);
   const lums = new Float32Array(imgArea);
-  const yellowness = new Float32Array(imgArea);
-  const yelHist = new Uint32Array(512);
   for (let i = 0; i < imgArea; i++) {
     const r = data[i * 4];
     const g = data[i * 4 + 1];
     const b = data[i * 4 + 2];
     lums[i] = 0.299 * r + 0.587 * g + 0.114 * b;
-    const yv = Math.min(r, g) - b;
-    yellowness[i] = yv;
-    const bin = Math.max(0, Math.min(511, Math.round(yv) + 255));
-    yelHist[bin]++;
     const [hh, ss, vv] = rgbToHsv(r, g, b);
     hues[i] = hh;
     sats[i] = Math.round(ss);
@@ -1128,70 +793,18 @@ export async function detectImageInBrowser(
       break;
     }
   }
-  let yAcc = 0;
-  let medianY = 0;
-  for (let b = 0; b < 512; b++) {
-    yAcc += yelHist[b];
-    if (yAcc >= imgArea / 2) {
-      medianY = b - 255;
-      break;
-    }
-  }
 
-  const localBg = boxMean(lums, w, h, 12);
-  const darkRaw = new Uint8Array(imgArea);
   const darkInk = new Uint8Array(imgArea);
   const veryDark = new Uint8Array(imgArea);
-  const yellowStrong = new Uint8Array(imgArea);
-  const yellowSoft = new Uint8Array(imgArea);
+  const yellowMaskGlobal = new Uint8Array(imgArea);
   const boundaryMask = new Uint8Array(imgArea);
-
-  const sStrongMin = Math.max(42, medianS + 24);
-  const sSoftMin = Math.max(36, medianS + 16);
-  const yStrongMin = Math.max(16, medianY + 10);
-  const ySoftMin = Math.max(14, medianY + 8);
-  let yellowStrongCount = 0;
+  const ySatMin = Math.max(45, medianS + 22);
   for (let i = 0; i < imgArea; i++) {
     if (lums[i] < 120) darkInk[i] = 1;
     if (lums[i] < 105) veryDark[i] = 1;
-
-    const hVal = hues[i];
-    const sVal = sats[i];
-    const vVal = vals[i];
-    const yVal = yellowness[i];
-    if (hVal >= 14 && hVal <= 52 && sVal >= sStrongMin && vVal >= 100 && yVal >= yStrongMin) {
-      yellowStrong[i] = 1;
-      yellowStrongCount++;
-    }
-    if (hVal >= 14 && hVal <= 54 && sVal >= sSoftMin && vVal >= 100 && yVal >= ySoftMin) {
-      yellowSoft[i] = 1;
-    }
-    const isBrightYellow = yellowSoft[i] === 1 && vVal >= 120;
-    if ((lums[i] < localBg[i] - 14 && !isBrightYellow) || lums[i] < 125) {
-      darkRaw[i] = 1;
-    }
-  }
-  const darkLine = removeSmallComponents8(darkRaw, w, h, 8);
-  for (let i = 0; i < imgArea; i++) {
-    if (darkLine[i] || yellowStrong[i]) boundaryMask[i] = 1;
-  }
-
-  const nearDarkRad = Math.min(14, Math.max(8, Math.round(Math.min(w, h) * 0.025)));
-  const nearDark = dilateMask(darkLine, w, h, nearDarkRad);
-  const yellowWall = new Uint8Array(imgArea);
-  let yellowWallCount = 0;
-  for (let i = 0; i < imgArea; i++) {
-    if (yellowStrong[i] || (yellowSoft[i] && nearDark[i])) {
-      yellowWall[i] = 1;
-      yellowWallCount++;
-    }
-  }
-
-  const darkOnly = new Uint8Array(imgArea);
-  const combinedWall = new Uint8Array(imgArea);
-  for (let i = 0; i < imgArea; i++) {
-    if (darkLine[i] && !yellowWall[i]) darkOnly[i] = 1;
-    if (darkLine[i] || yellowWall[i]) combinedWall[i] = 1;
+    const isYellow = hues[i] >= 15 && hues[i] <= 45 && sats[i] >= ySatMin && vals[i] >= 110;
+    if (isYellow) yellowMaskGlobal[i] = 1;
+    if (lums[i] < 135 || isYellow) boundaryMask[i] = 1;
   }
 
   const thickDark =
@@ -1201,210 +814,133 @@ export async function detectImageInBrowser(
 
   const allCandidates: { pts: [number, number][]; area: number; score: number }[] = [];
 
-  // 1A. Yellow inner wall + outer dark boundary line (try yellowWall alone first to avoid fiber splits)
-  if (yellowWallCount >= imgArea * 0.0008) {
-    const minDim = Math.min(w, h);
-    const radii = Array.from(
-      new Set([
-        1,
-        Math.max(2, Math.min(5, Math.round(minDim * 0.004))),
-        Math.max(3, Math.min(6, Math.round(minDim * 0.006))),
-        Math.max(4, Math.min(7, Math.round(minDim * 0.008))),
-        Math.max(6, Math.min(9, Math.round(minDim * 0.012))),
-        Math.max(8, Math.min(11, Math.round(minDim * 0.016))),
-      ])
-    );
+  // 1. Paper-relative yellow border detection (matching Python _detect_yellow_parcels)
+  const stages: [number, number, number][] = [
+    [Math.max(42, medianS + 28), 110, Math.max(2, Math.round(Math.min(w, h) * 0.006))],
+    [Math.max(32, medianS + 18), 120, Math.max(3, Math.round(Math.min(w, h) * 0.011))],
+  ];
+  for (const [sMin, vMin, rad] of stages) {
+    if (sMin >= 240) continue;
+    const yMask = new Uint8Array(imgArea);
+    let yCount = 0;
+    for (let i = 0; i < imgArea; i++) {
+      if (hues[i] >= 15 && hues[i] <= 45 && sats[i] >= sMin && vals[i] >= vMin) {
+        yMask[i] = 1;
+        yCount++;
+      }
+    }
+    if (yCount < imgArea * 0.0012 || yCount > imgArea * 0.45) continue;
 
-    for (const wallSrc of [yellowWall, combinedWall]) {
-      let foundStrong = false;
-      for (const rClose of radii) {
-        const barrier = erodeMask(dilateMask(wallSrc, w, h, rClose), w, h, rClose);
-        const interior = fillClosedLoops(barrier, w, h);
-        const visited = new Uint8Array(imgArea);
-        const stageCands: {
-          pts: [number, number][];
-          area: number;
-          score: number;
-          yf: number;
-          dm: number;
-        }[] = [];
-
-        for (let start = 0; start < imgArea; start++) {
-          if (!interior[start] || visited[start]) continue;
-          const queue = [start];
-          visited[start] = 1;
-          const compPixels: number[] = [];
-          let minX = w, minY = h, maxX = 0, maxY = 0;
-          for (let q = 0; q < queue.length; q++) {
-            const idx = queue[q];
-            compPixels.push(idx);
-            const x = idx % w;
-            const y = (idx - x) / w;
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
-            for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
-              if (n >= 0 && n < imgArea && interior[n] && !visited[n]) {
-                if (Math.abs((n % w) - x) <= 1) {
-                  visited[n] = 1;
-                  queue.push(n);
-                }
-              }
+    // True morphological closing (dilate then erode) so nearby "jalan" lines are NOT bridged
+    const closedYellow = erodeMask(dilateMask(yMask, w, h, rad), w, h, rad);
+    const filledInteriors = fillClosedLoops(closedYellow, w, h);
+    const targetYellow = erodeMask(filledInteriors, w, h, Math.max(1, Math.floor(rad / 2)));
+    const visited = new Uint8Array(imgArea);
+    for (let start = 0; start < imgArea; start++) {
+      if (!targetYellow[start] || visited[start]) continue;
+      const queue = [start];
+      visited[start] = 1;
+      const compPixels: number[] = [];
+      let minX = w, minY = h, maxX = 0, maxY = 0;
+      for (let q = 0; q < queue.length; q++) {
+        const idx = queue[q];
+        compPixels.push(idx);
+        const x = idx % w;
+        const y = (idx - x) / w;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
+          if (n >= 0 && n < imgArea && targetYellow[n] && !visited[n]) {
+            if (Math.abs((n % w) - x) <= 1) {
+              visited[n] = 1;
+              queue.push(n);
             }
           }
-          if (compPixels.length < imgArea * 0.015 || compPixels.length > imgArea * 0.75) continue;
-          const touches =
-            Number(minX <= 2) + Number(minY <= 2) + Number(maxX >= w - 3) + Number(maxY >= h - 3);
-          if (touches >= 3) continue;
-
-          const compMask = new Uint8Array(imgArea);
-          for (const p of compPixels) compMask[p] = 1;
-
-          const grown = growAcrossYellowToDark(compMask, darkLine, w, h);
-          const rawBoundary = traceOuterBoundary(grown, w, h);
-          if (rawBoundary.length < 12) continue;
-
-          const peri = polygonPerimeter(rawBoundary);
-          const eps = Math.max(2.5, Math.min(6.5, peri * 0.003));
-          const dp = douglasPeucker(rawBoundary, eps);
-          if (dp.length < 3) continue;
-
-          const simp = simplifyParcelPolygon(dp, imgDiag, 0.011, 11);
-          const snapped = snapPolygonToLines(simp, darkOnly, w, h, combinedWall, true);
-          const cleaned = simplifyParcelPolygon(snapped, imgDiag, 0.012, 12);
-          const ptsFinal = cleaned.length >= 3 && isSimplePolygon(cleaned) ? cleaned : snapped;
-          if (!isSimplePolygon(ptsFinal)) continue;
-
-          const polyArea = polygonArea(ptsFinal);
-          if (polyArea < imgArea * 0.015 || polyArea > imgArea * 0.78) continue;
-
-          const { innerYelMean, innerYelFrac, outerDarkMean, outerDarkMin } = scoreInnerYellowWall(
-            ptsFinal,
-            darkLine,
-            yellowWall,
-            w,
-            h
-          );
-          if (innerYelFrac < 0.15 && innerYelMean < 0.06 && outerDarkMean < 0.50) continue;
-
-          const polyPeri = Math.max(1, polygonPerimeter(ptsFinal));
-          const compactness = (4 * Math.PI * polyArea) / (polyPeri * polyPeri);
-          const yellowBonus = innerYelFrac >= 0.30 || innerYelMean >= 0.14 ? 120 : 0;
-          const score =
-            (yellowBonus +
-              innerYelMean * 260 +
-              innerYelFrac * 220 +
-              outerDarkMean * 180 +
-              outerDarkMin * 140 +
-              10 * compactness) *
-            Math.pow(polyArea / imgArea, 0.16);
-
-          stageCands.push({
-            pts: ptsFinal.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]),
-            area: polyArea / (scale * scale),
-            score,
-            yf: innerYelFrac,
-            dm: outerDarkMean,
-          });
-        }
-
-        if (stageCands.length > 0) {
-          for (const c of stageCands) {
-            allCandidates.push({ pts: c.pts, area: c.area, score: c.score });
-          }
-          stageCands.sort((a, b) => b.score - a.score);
-          if (stageCands[0].yf >= 0.55 && stageCands[0].dm >= 0.50) {
-            foundStrong = true;
-            break;
-          }
         }
       }
-      if (foundStrong || allCandidates.length > 0) break;
+      const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
+      if (bboxArea < imgArea * 0.015 || bboxArea > imgArea * 0.70) continue;
+      const touches =
+        Number(minX <= 2) + Number(minY <= 2) + Number(maxX >= w - 3) + Number(maxY >= h - 3);
+      if (touches >= 3) continue;
+
+      const compMask = new Uint8Array(imgArea);
+      for (const p of compPixels) compMask[p] = 1;
+      const rawBoundary = traceOuterBoundary(compMask, w, h);
+      if (rawBoundary.length < 12) continue;
+      const peri = polygonPerimeter(rawBoundary);
+      const rawSimplified = douglasPeucker(rawBoundary, Math.max(5, peri * 0.018));
+      if (rawSimplified.length < 3) continue;
+      const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.036, 15);
+      const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
+      const polyArea = polygonArea(snapped);
+      if (polyArea < imgArea * 0.015) continue;
+
+      const { minEdge, meanEdge } = scorePerEdgeThickness(
+        snapped,
+        thickDark,
+        darkInk,
+        yellowMaskGlobal,
+        w,
+        h
+      );
+      const score = (40 + meanEdge * 180 + minEdge * 220) * Math.pow(polyArea / imgArea, 0.18);
+      allCandidates.push({
+        pts: snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]),
+        area: polyArea / (scale * scale),
+        score,
+      });
     }
-  }
-
-  // 1B. Pure-yellow closed loop fallback (when dark lines aren't helpful)
-  if (allCandidates.length === 0) {
-    const stages: [number, number, number][] = [
-      [Math.max(42, medianS + 28), 110, Math.max(2, Math.round(Math.min(w, h) * 0.006))],
-      [Math.max(32, medianS + 18), 120, Math.max(3, Math.round(Math.min(w, h) * 0.011))],
-    ];
-    for (const [sMin, vMin, rad] of stages) {
-      if (sMin >= 240) continue;
-      const yMask = new Uint8Array(imgArea);
-      let yCount = 0;
-      for (let i = 0; i < imgArea; i++) {
-        if (hues[i] >= 14 && hues[i] <= 52 && sats[i] >= sMin && vals[i] >= vMin) {
-          yMask[i] = 1;
-          yCount++;
-        }
-      }
-      if (yCount < imgArea * 0.0012 || yCount > imgArea * 0.45) continue;
-
-      const closedYellow = erodeMask(dilateMask(yMask, w, h, rad), w, h, rad);
-      const filledInteriors = fillClosedLoops(closedYellow, w, h);
-      const targetYellow = erodeMask(filledInteriors, w, h, Math.max(1, Math.floor(rad / 2)));
-      const visited = new Uint8Array(imgArea);
+    if (allCandidates.length === 0) {
+      // Fallback for gapped/dashed yellow border: ConvexHull of largest yellow component
+      const visitedC = new Uint8Array(imgArea);
       for (let start = 0; start < imgArea; start++) {
-        if (!targetYellow[start] || visited[start]) continue;
+        if (!closedYellow[start] || visitedC[start]) continue;
         const queue = [start];
-        visited[start] = 1;
-        const compPixels: number[] = [];
+        visitedC[start] = 1;
+        const compPts: [number, number][] = [];
         let minX = w, minY = h, maxX = 0, maxY = 0;
         for (let q = 0; q < queue.length; q++) {
           const idx = queue[q];
-          compPixels.push(idx);
           const x = idx % w;
           const y = (idx - x) / w;
+          if (q % 2 === 0) compPts.push([x, y]);
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;
           if (y < minY) minY = y;
           if (y > maxY) maxY = y;
           for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
-            if (n >= 0 && n < imgArea && targetYellow[n] && !visited[n]) {
+            if (n >= 0 && n < imgArea && closedYellow[n] && !visitedC[n]) {
               if (Math.abs((n % w) - x) <= 1) {
-                visited[n] = 1;
+                visitedC[n] = 1;
                 queue.push(n);
               }
             }
           }
         }
         const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
-        if (bboxArea < imgArea * 0.015 || bboxArea > imgArea * 0.70) continue;
-        const touches =
-          Number(minX <= 2) + Number(minY <= 2) + Number(maxX >= w - 3) + Number(maxY >= h - 3);
-        if (touches >= 3) continue;
-
-        const compMask = new Uint8Array(imgArea);
-        for (const p of compPixels) compMask[p] = 1;
-        const rawBoundary = traceOuterBoundary(compMask, w, h);
-        if (rawBoundary.length < 12) continue;
-        const peri = polygonPerimeter(rawBoundary);
-        const rawSimplified = douglasPeucker(rawBoundary, Math.max(3.5, peri * 0.008));
-        if (rawSimplified.length < 3) continue;
-        const simplified = simplifyParcelPolygon(rawSimplified, imgDiag);
-        const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
-        const polyArea = polygonArea(snapped);
-        if (polyArea < imgArea * 0.015) continue;
-
-        const { minEdge, meanEdge } = scorePerEdgeThickness(
-          snapped,
-          thickDark,
-          darkInk,
-          yellowWall,
-          w,
-          h
+        if (bboxArea < imgArea * 0.02 || bboxArea > imgArea * 0.75 || compPts.length < 12) continue;
+        const hull = convexHull2D(compPts);
+        const simp = simplifyParcelPolygon(
+          douglasPeucker(hull, Math.max(6, Math.hypot(w, h) * 0.015)),
+          Math.hypot(w, h),
+          0.025,
+          12
         );
-        const score = (40 + meanEdge * 180 + minEdge * 220) * Math.pow(polyArea / imgArea, 0.18);
-        allCandidates.push({
-          pts: snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]),
-          area: polyArea / (scale * scale),
-          score,
-        });
+        const snapped = snapPolygonToLines(simp, yMask, w, h);
+        const polyArea = polygonArea(snapped);
+        if (polyArea >= imgArea * 0.015) {
+          allCandidates.push({
+            pts: snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]),
+            area: polyArea / (scale * scale),
+            score: 180 * Math.pow(polyArea / imgArea, 0.18),
+          });
+        }
       }
-      if (allCandidates.length > 0) break;
     }
+    if (allCandidates.length > 0) break;
   }
 
   // 2. Thick dark border detection (e.g. parcel 05709) with text-dent smoothing
@@ -1414,7 +950,7 @@ export async function detectImageInBrowser(
   const smoothRad = Math.max(6, Math.round(Math.min(w, h) * 0.030));
   const thickOrYellow = new Uint8Array(imgArea);
   for (let i = 0; i < imgArea; i++) {
-    if (thickDark[i] || yellowWall[i]) thickOrYellow[i] = 1;
+    if (thickDark[i] || yellowMaskGlobal[i]) thickOrYellow[i] = 1;
   }
 
   const visitedT = new Uint8Array(imgArea);
@@ -1455,7 +991,7 @@ export async function detectImageInBrowser(
     const rawSimplified = douglasPeucker(rawBoundary, Math.max(6, peri * 0.025));
     if (rawSimplified.length < 3) continue;
 
-    const simplified = simplifyParcelPolygon(rawSimplified, imgDiag, 0.025, 12);
+    const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.025, 12);
     const snapped = snapPolygonToLines(simplified, thickOrYellow, w, h);
     const polyArea = polygonArea(snapped);
     if (polyArea < imgArea * 0.015) continue;
@@ -1464,7 +1000,7 @@ export async function detectImageInBrowser(
       snapped,
       thickDark,
       darkInk,
-      yellowWall,
+      yellowMaskGlobal,
       w,
       h
     );
@@ -1476,7 +1012,7 @@ export async function detectImageInBrowser(
     });
   }
 
-  // 3. Fallback: closed interior regions from dark/yellow lines combined
+  // 3. Fallback: closed interior regions from dark/yellow lines combined (handles dashed borders)
   if (allCandidates.length === 0) {
     for (const fRad of [3, 5]) {
       const combinedLines = dilateMask(boundaryMask, w, h, fRad);
@@ -1518,7 +1054,7 @@ export async function detectImageInBrowser(
         const peri = polygonPerimeter(rawBoundary);
         const rawSimplified = douglasPeucker(rawBoundary, Math.max(4, peri * 0.015));
         if (rawSimplified.length < 3) continue;
-        const simplified = simplifyParcelPolygon(rawSimplified, imgDiag, 0.025, 12);
+        const simplified = simplifyParcelPolygon(rawSimplified, Math.hypot(w, h), 0.025, 12);
         const snapped = snapPolygonToLines(simplified, boundaryMask, w, h);
         const polyArea = polygonArea(snapped);
         if (polyArea < imgArea * 0.015) continue;
@@ -1527,7 +1063,7 @@ export async function detectImageInBrowser(
           snapped,
           thickDark,
           darkInk,
-          yellowWall,
+          yellowMaskGlobal,
           w,
           h
         );
@@ -1539,66 +1075,6 @@ export async function detectImageInBrowser(
         });
       }
       if (allCandidates.length > 0) break;
-    }
-  }
-
-  // 4. Last-resort fallback for open gapped/dashed yellow border: ConvexHull of merged yellow fragments
-  if (allCandidates.length === 0 && yellowStrongCount >= 20) {
-    const rad = Math.max(2, Math.round(Math.min(w, h) * 0.008));
-    const closedYellow = erodeMask(dilateMask(yellowStrong, w, h, rad), w, h, rad);
-    const visitedC = new Uint8Array(imgArea);
-    const mergedPts: [number, number][] = [];
-    let mMinX = w, mMinY = h, mMaxX = 0, mMaxY = 0;
-    for (let start = 0; start < imgArea; start++) {
-      if (!closedYellow[start] || visitedC[start]) continue;
-      const queue = [start];
-      visitedC[start] = 1;
-      const compPts: [number, number][] = [];
-      let minX = w, minY = h, maxX = 0, maxY = 0;
-      for (let q = 0; q < queue.length; q++) {
-        const idx = queue[q];
-        const x = idx % w;
-        const y = (idx - x) / w;
-        if (q % 2 === 0) compPts.push([x, y]);
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-        for (const n of [idx - 1, idx + 1, idx - w, idx + w]) {
-          if (n >= 0 && n < imgArea && closedYellow[n] && !visitedC[n]) {
-            if (Math.abs((n % w) - x) <= 1) {
-              visitedC[n] = 1;
-              queue.push(n);
-            }
-          }
-        }
-      }
-      if (queue.length >= 18) {
-        for (const pt of compPts) mergedPts.push(pt);
-        if (minX < mMinX) mMinX = minX;
-        if (minY < mMinY) mMinY = minY;
-        if (maxX > mMaxX) mMaxX = maxX;
-        if (maxY > mMaxY) mMaxY = maxY;
-      }
-    }
-    const mergedBboxArea = (mMaxX - mMinX + 1) * (mMaxY - mMinY + 1);
-    if (mergedPts.length >= 12 && mergedBboxArea >= imgArea * 0.02 && mergedBboxArea <= imgArea * 0.78) {
-      const hull = convexHull2D(mergedPts);
-      const simp = simplifyParcelPolygon(
-        douglasPeucker(hull, Math.max(6, imgDiag * 0.015)),
-        imgDiag,
-        0.025,
-        12
-      );
-      const snapped = snapPolygonToLines(simp, yellowStrong, w, h);
-      const polyArea = polygonArea(snapped);
-      if (polyArea >= imgArea * 0.015) {
-        allCandidates.push({
-          pts: snapped.map(([x, y]) => [Math.round(x / scale), Math.round(y / scale)]),
-          area: polyArea / (scale * scale),
-          score: 60 * Math.pow(polyArea / imgArea, 0.18),
-        });
-      }
     }
   }
 

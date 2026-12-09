@@ -6,7 +6,8 @@ import type {
   ParcelAttributes,
   UploadDigitizeResponse,
 } from "../types/geospatial";
-import { buildDxfFromPixels, parseDxfFileInBrowser } from "../utils/clientCad";
+import { buildDxfFromProjected, parseDxfFileInBrowser } from "../utils/clientCad";
+import { buildBrowserGeoJson, buildBrowserShapefileZip } from "../utils/clientGeo";
 import { detectImageInBrowser } from "../utils/clientVision";
 
 export const API_BASE_URL: string = "";
@@ -20,50 +21,6 @@ function isLocalBackend(): boolean {
 function isJsonResponse(res: Response): boolean {
   const ct = res.headers.get("content-type") || "";
   return ct.includes("application/json");
-}
-
-function buildBrowserGeoJson(
-  pixelPoints: [number, number][],
-  metersPerPixel: number,
-  projectedCrs: string,
-  anchorX?: number | null,
-  anchorY?: number | null,
-  attributes?: ParcelAttributes
-): string {
-  const originX = anchorX ?? 747200; // Approx Sampang in EPSG:23836/32749 meters
-  const originY = anchorY ?? 9205000;
-  const [refX, refY] = pixelPoints[0] ?? [0, 0];
-  const ring = pixelPoints.map(([px, py]) => [
-    originX + (px - refX) * metersPerPixel,
-    originY - (py - refY) * metersPerPixel,
-  ]);
-  if (ring.length > 0) ring.push(ring[0]);
-
-  const props: Record<string, string | number> = {
-    id: "K1",
-    crs: projectedCrs,
-  };
-  if (attributes) {
-    for (const [k, v] of Object.entries(attributes)) {
-      if (v && v.trim()) props[k] = v.trim();
-    }
-  }
-
-  return JSON.stringify(
-    {
-      type: "FeatureCollection",
-      crs: { type: "name", properties: { name: projectedCrs } },
-      features: [
-        {
-          type: "Feature",
-          geometry: { type: "Polygon", coordinates: [ring] },
-          properties: props,
-        },
-      ],
-    },
-    null,
-    2
-  );
 }
 
 export const apiClient = {
@@ -100,7 +57,11 @@ export const apiClient = {
           throw new Error(err.detail || "Gagal memproses gambar.");
         }
       } catch (err) {
-        if (err instanceof Error && err.message !== "Failed to fetch" && !err.message.includes("NetworkError")) {
+        if (
+          err instanceof Error &&
+          err.message !== "Failed to fetch" &&
+          !err.message.includes("NetworkError")
+        ) {
           throw err;
         }
       }
@@ -178,13 +139,17 @@ export const apiClient = {
           throw new Error(err.detail || "Gagal mengekspor data.");
         }
       } catch (err) {
-        if (err instanceof Error && err.message !== "Failed to fetch" && !err.message.includes("NetworkError")) {
+        if (
+          err instanceof Error &&
+          err.message !== "Failed to fetch" &&
+          !err.message.includes("NetworkError")
+        ) {
           throw err;
         }
       }
     }
 
-    // Browser-side fallback for Netlify static hosting
+    // Browser-side export (proj4 + Turf + JSZip Shapefile + DXF MTEXT) for Netlify
     const cleanName =
       (payload.custom_filename || "hasil_digitasi_bidang")
         .trim()
@@ -192,7 +157,14 @@ export const apiClient = {
         .replace(/[^A-Za-z0-9._-]+/g, "_") || "hasil_digitasi_bidang";
 
     if (payload.export_format === "dxf") {
-      const dxfText = buildDxfFromPixels(payload.pixel_points, payload.meters_per_pixel);
+      const dxfText = buildDxfFromProjected(
+        payload.pixel_points,
+        payload.meters_per_pixel,
+        payload.projected_crs,
+        payload.anchor_x,
+        payload.anchor_y,
+        payload.attributes
+      );
       const blob = new Blob([dxfText], { type: "application/dxf" });
       return {
         requested_format: "dxf",
@@ -202,10 +174,29 @@ export const apiClient = {
       };
     }
 
+    if (payload.export_format === "shapefile") {
+      const zipBlob = await buildBrowserShapefileZip(
+        payload.pixel_points,
+        payload.meters_per_pixel,
+        payload.projected_crs,
+        cleanName,
+        payload.anchor_x,
+        payload.anchor_y,
+        payload.attributes
+      );
+      return {
+        requested_format: "shapefile",
+        actual_format: "shapefile",
+        filename: `${cleanName}_shp.zip`,
+        download_url: URL.createObjectURL(zipBlob),
+      };
+    }
+
     const geojsonText = buildBrowserGeoJson(
       payload.pixel_points,
       payload.meters_per_pixel,
       payload.projected_crs,
+      cleanName,
       payload.anchor_x,
       payload.anchor_y,
       payload.attributes
@@ -219,7 +210,7 @@ export const apiClient = {
       note:
         payload.export_format === "geojson"
           ? null
-          : "Mode static Netlify: diekspor sebagai GeoJSON (jalankan server Python lokal untuk Shapefile/GeoPackage).",
+          : "Mode static Netlify: GeoPackage diekspor sebagai GeoJSON (gunakan Shapefile .zip, GeoJSON, atau DXF).",
     };
   },
 

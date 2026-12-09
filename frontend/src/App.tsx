@@ -685,12 +685,12 @@ export function App() {
                           <polygon
                             points={proj.map(([x, y]) => `${x},${y}`).join(" ")}
                             fill="none"
-                            stroke="#2563eb"
+                            stroke="#003C77"
                             strokeWidth="2.8"
                             strokeLinejoin="round"
                           />
                           {proj.map(([x, y], idx) => (
-                            <circle key={idx} cx={x} cy={y} r="4" fill="#2563eb" />
+                            <circle key={idx} cx={x} cy={y} r="4" fill="#003C77" />
                           ))}
                           {attrLines.length > 0 && (
                             <text
