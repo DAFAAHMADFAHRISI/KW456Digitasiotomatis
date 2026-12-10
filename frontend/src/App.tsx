@@ -1,7 +1,5 @@
 import { useMemo, useState, type ChangeEvent } from "react";
 import { apiClient } from "./api/client";
-import { ExportPreviewLayout } from "./components/ExportPreviewLayout";
-import { InteractivePolygonOverlay } from "./components/InteractivePolygonOverlay";
 import type {
   DetectedObjectItem,
   ExportFormat,
@@ -34,7 +32,6 @@ const STEPS: { id: WorkflowStep; label: string }[] = [
   { id: "digitasi", label: "Digitasi Otomatis" },
   { id: "kalibrasi", label: "Kalibrasi & CRS" },
   { id: "export", label: "Export Data" },
-  { id: "hasil", label: "Hasil Export" },
 ];
 
 const CRS_OPTIONS = [
@@ -74,14 +71,13 @@ export function App() {
   const [candidates, setCandidates] = useState<DetectedObjectItem[]>([]);
   const [initialPointsMap, setInitialPointsMap] = useState<Record<number, [number, number][]>>({});
   const [activeId, setActiveId] = useState<number | null>(null);
-  const [approved, setApproved] = useState(false);
 
   // Calibration & CRS (per polygon id)
   const [calibrationsById, setCalibrationsById] = useState<
     Record<number, PolygonCalibration>
   >({});
   const [projectedCrs, setProjectedCrs] = useState<string>("EPSG:23836");
-  const [locationMode, setLocationMode] = useState<"provisional" | "anchor">("provisional");
+  const [useCustomAnchor, setUseCustomAnchor] = useState<boolean>(false);
   const [anchorX, setAnchorX] = useState<string>("238000");
   const [anchorY, setAnchorY] = useState<string>("9228000");
 
@@ -159,8 +155,6 @@ export function App() {
     setUploading(true);
     setUploadError(null);
     setLastExport(null);
-    setCalibrationsById({});
-    setApproved(false);
     try {
       const res = await apiClient.uploadAndDetect(file, 0.25);
       setUploadResult(res);
@@ -212,6 +206,30 @@ export function App() {
     });
   }
 
+  function handleAddPickedPolygon(pts: [number, number][]) {
+    const nextId =
+      candidates.reduce((maxId, c) => Math.max(maxId, c.id), 0) + 1;
+    const areaPx = Math.round(computePixelArea(pts));
+    const newItem: DetectedObjectItem = {
+      id: nextId,
+      index: nextId,
+      object_type: "land_parcel",
+      confidence_score: 0.95,
+      pixel_points: pts,
+      pixel_area: areaPx,
+      area_sqm: 0,
+      perimeter_m: 0,
+      geojson: { type: "Polygon", coordinates: [[]] },
+      validation_status: "ready",
+    };
+    setCandidates((prev) => [...prev, newItem]);
+    setInitialPointsMap((prev) => ({
+      ...prev,
+      [nextId]: pts.map(([x, y]) => [x, y]),
+    }));
+    setActiveId(nextId);
+  }
+
   function handleDeleteActivePolygon() {
     if (!activeCandidate) return;
     const removedId = activeCandidate.id;
@@ -224,87 +242,6 @@ export function App() {
     });
     setActiveId(remaining.length > 0 ? remaining[0].id : null);
   }
-
-  function handleAddPolygon(newPoints: [number, number][]) {
-  const nextId = candidates.reduce((m, c) => Math.max(m, c.id), 0) + 1;
-  const pxArea = computePixelArea(newPoints);
-
-  const newItem: DetectedObjectItem = {
-    id: nextId,
-    index: candidates.length + 1,
-    object_type: "parcel",
-    confidence_score: 1,
-    pixel_points: newPoints,
-    pixel_area: pxArea,
-    area_sqm: 0,
-    perimeter_m: 0,
-    geojson: { type: "Polygon", coordinates: [] },
-    validation_status: "manual_click",
-  };
-
-  setCandidates((prev) => [...prev, newItem]);
-  setInitialPointsMap((prev) => ({
-    ...prev,
-    [nextId]: newPoints.map(([x, y]) => [x, y] as [number, number]),
-  }));
-
-  // Saran awal: pakai luas resmi bidang sebelumnya (boleh diubah user)
-  if (activeCal.officialAreaM2 !== null && pxArea > 0) {
-    setCalibrationsById((prev) => ({
-      ...prev,
-      [nextId]: {
-        officialAreaInput: activeCal.officialAreaInput,
-        officialAreaM2: activeCal.officialAreaM2,
-        metersPerPixel: computeMetersPerPixel(activeCal.officialAreaM2!, pxArea),
-        isLocked: false,
-      },
-    }));
-  }
-
-  setActiveId(nextId);
-  setApproved(false);
-}
-
-  function handleChangeOfficialAreaInput(nextInput: string) {
-    if (!activeCandidate) return;
-    const targetId = activeCandidate.id;
-    const parsed = parsePositiveDecimal(nextInput);
-    setCalibrationsById((prev) => {
-      const current = prev[targetId] ?? EMPTY_CALIBRATION;
-      const nextScale = current.isLocked
-        ? current.metersPerPixel
-        : parsed !== null && activePixelArea > 0
-          ? computeMetersPerPixel(parsed, activePixelArea)
-          : null;
-      return {
-        ...prev,
-        [targetId]: {
-          ...current,
-          officialAreaInput: nextInput,
-          officialAreaM2: parsed,
-          metersPerPixel: nextScale,
-        },
-      };
-    });
-  }
-
-  function handleLockScaleFromOfficialArea() {
-    if (!activeCandidate) return;
-    const targetId = activeCandidate.id;
-    const parsed = parsePositiveDecimal(activeCal.officialAreaInput);
-    if (parsed === null || activePixelArea <= 0) return;
-    const lockedScale = computeMetersPerPixel(parsed, activePixelArea);
-    if (lockedScale === null) return;
-    setCalibrationsById((prev) => ({
-      ...prev,
-      [targetId]: {
-        officialAreaInput: activeCal.officialAreaInput,
-        officialAreaM2: parsed,
-        metersPerPixel: lockedScale,
-        isLocked: true,
-      },
-    }));
-    setApproved(true);
   }
 
   async function handleExport(format: ExportFormat) {
@@ -329,8 +266,8 @@ export function App() {
         projected_crs: projectedCrs,
         custom_filename: customStem,
         export_format: format,
-        anchor_x: locationMode === "anchor" ? Number(anchorX) || null : null,
-        anchor_y: locationMode === "anchor" ? Number(anchorY) || null : null,
+        anchor_x: useCustomAnchor ? Number(anchorX) || null : null,
+        anchor_y: useCustomAnchor ? Number(anchorY) || null : null,
         attributes,
         parcel_label: activeIndexLabel,
         calibration_attributes: {
@@ -341,7 +278,6 @@ export function App() {
         },
       });
       setLastExport(res);
-      setApproved(true);
 
       const link = document.createElement("a");
       link.href = res.download_url;
@@ -357,15 +293,6 @@ export function App() {
   }
 
   const epsgNumber = projectedCrs.replace("EPSG:", "");
-  const calibrationStatusText =
-    isActiveCalibrated && activeScaleMPerPx !== null
-      ? `${formatScaleMPerPx(activeScaleMPerPx, 4)} m/px${activeCal.isLocked ? " (terkunci)" : ""}`
-      : "— (piksel)";
-  const sessionAreaText =
-    isActiveCalibrated && activeAreaM2 !== null
-      ? `${formatAreaM2(activeAreaM2)} m²`
-      : "—";
-
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -394,29 +321,6 @@ export function App() {
             </button>
           ))}
         </nav>
-
-        <hr className="sidebar-divider" />
-
-        <div className="session-card">
-          <div className="session-title">Status sesi</div>
-          <ul className="session-list">
-            <li>
-              Gambar:{" "}
-              {uploadResult ? (
-                <span>✅ {uploadResult.original_filename}</span>
-              ) : (
-                <span>—</span>
-              )}
-            </li>
-            <li>Kandidat: {candidates.length}</li>
-            <li>
-              Polygon final: {candidates.length}
-              {approved ? " (disetujui)" : ""}
-            </li>
-            <li>Kalibrasi: {calibrationStatusText}</li>
-            <li>Luas: {sessionAreaText}</li>
-          </ul>
-        </div>
       </aside>
 
       <main className="main-content">
@@ -448,19 +352,6 @@ export function App() {
               </div>
 
               {uploadError && <div className="error-banner">{uploadError}</div>}
-
-              {uploadResult && (
-                <div className="upload-result-box">
-                  <div className="success-banner">
-                    Berhasil mendeteksi <strong>{candidates.length}</strong> kandidat polygon dari{" "}
-                    <strong>{uploadResult.original_filename}</strong> ({uploadResult.image_width} ×{" "}
-                    {uploadResult.image_height} px).{" "}
-                    {!isActiveCalibrated
-                      ? "Silakan masukkan luas resmi pada surat ukur (m²) di panel kanan Polygon Editor untuk mengkalibrasi satuan meter persegi."
-                      : "Luas sudah terkalibrasi dalam m²."}
-                  </div>
-                </div>
-              )}
             </div>
 
             {uploadResult && activeCandidate && (
@@ -484,6 +375,7 @@ export function App() {
                   onChangeOfficialAreaInput={handleChangeOfficialAreaInput}
                   onLockScaleFromOfficialArea={handleLockScaleFromOfficialArea}
                   onChangePoints={handleUpdateActivePoints}
+                  onAddPolygon={handleAddPickedPolygon}
                   onDeletePolygon={handleDeleteActivePolygon}
                   onAddPolygon={handleAddPolygon}
                   onNextStep={() => setStep("kalibrasi")}
@@ -507,10 +399,6 @@ export function App() {
             ) : (
               <div className="stack-cards">
                 <section className="card">
-                  <h2 className="section-heading">1. Skala ({activeIndexLabel})</h2>
-                  <label className="field-label" htmlFor="kalibrasi-official-area">
-                    Luas resmi pada surat ukur (m²)
-                  </label>
                   <div className="stepper-input-row">
                     <input
                       id="kalibrasi-official-area"
@@ -576,30 +464,18 @@ export function App() {
                   </div>
 
                   <div className="field-block">
-                    <label className="field-label">Lokasi</label>
-                    <div className="radio-inline-group">
-                      <label className="radio-option">
-                        <input
-                          type="radio"
-                          name="locationMode"
-                          checked={locationMode === "provisional"}
-                          onChange={() => setLocationMode("provisional")}
-                        />
-                        <span>Perkiraan sekitar Sampang (sementara)</span>
-                      </label>
-                      <label className="radio-option">
-                        <input
-                          type="radio"
-                          name="locationMode"
-                          checked={locationMode === "anchor"}
-                          onChange={() => setLocationMode("anchor")}
-                        />
-                        <span>Isi koordinat titik acuan</span>
-                      </label>
-                    </div>
+                    <label className="radio-option">
+                      <input
+                        type="checkbox"
+                        checked={useCustomAnchor}
+                        onChange={(e) => setUseCustomAnchor(e.target.checked)}
+                        style={{ accentColor: "#003C77", width: 15, height: 15 }}
+                      />
+                      <span>Isi koordinat titik acuan (X / Y)</span>
+                    </label>
                   </div>
 
-                  {locationMode === "anchor" && (
+                  {useCustomAnchor && (
                     <div className="grid-2-col" style={{ marginTop: 12 }}>
                       <div>
                         <label className="field-label">X / Easting (meter)</label>
@@ -621,10 +497,6 @@ export function App() {
                       </div>
                     </div>
                   )}
-
-                  <p className="caption-text">
-                    Polygon ditempatkan di sekitar Sampang, Jawa Timur agar langsung berskala meter. Posisi ini hanya perkiraan, bukan lokasi bidang yang sebenarnya.
-                  </p>
                 </section>
 
                 <div>
@@ -713,6 +585,39 @@ export function App() {
             ) : (
               <div className="stack-cards">
                 <section className="card">
+                  <div className="filter-k-row">
+                    <div>
+                      <label className="field-label" style={{ marginBottom: 2 }}>
+                        Filter Bidang (K) yang Diekspor
+                      </label>
+                      <span className="muted-sm">
+                        Pilih bidang mana yang akan dipratinjau dan diekspor ({candidates.length} bidang tersedia).
+                      </span>
+                    </div>
+                    <select
+                      className="form-select"
+                      style={{ maxWidth: 220 }}
+                      value={activeCandidate.id}
+                      onChange={(e) => {
+                        const nextId = Number(e.target.value);
+                        setActiveId(nextId);
+                        const idx = candidates.findIndex((c) => c.id === nextId);
+                        const stemBase = uploadResult?.original_filename
+                          ? uploadResult.original_filename.replace(/\.[^.]+$/, "")
+                          : "hasil_digitasi_bidang";
+                        setCustomFilename(`${stemBase}_K${idx >= 0 ? idx + 1 : 1}`);
+                      }}
+                    >
+                      {candidates.map((c, idx) => (
+                        <option key={c.id} value={c.id}>
+                          K{idx + 1} ({c.pixel_points.length} vertex)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </section>
+
+                <section className="card">
                   <div className="table-wrap">
                     <table className="data-table compact">
                       <thead>
@@ -758,7 +663,7 @@ export function App() {
                               : "—"}
                           </td>
                           <td>{epsgNumber}</td>
-                          <td>{locationMode === "provisional" ? "PROVISIONAL" : "ANCHOR"}</td>
+                          <td>{useCustomAnchor ? "ANCHOR" : "TERKALIBRASI"}</td>
                           <td>{attributes.nama_pemilik || "—"}</td>
                           <td>{attributes.no_hak || "—"}</td>
                           <td>{attributes.nib || "—"}</td>
@@ -911,12 +816,12 @@ export function App() {
                           <polygon
                             points={proj.map(([x, y]) => `${x},${y}`).join(" ")}
                             fill="none"
-                            stroke="#2563eb"
+                            stroke="#003C77"
                             strokeWidth="2.8"
                             strokeLinejoin="round"
                           />
                           {proj.map(([x, y], idx) => (
-                            <circle key={idx} cx={x} cy={y} r="4" fill="#2563eb" />
+                            <circle key={idx} cx={x} cy={y} r="4" fill="#003C77" />
                           ))}
                           {attrLines.length > 0 && (
                             <text
@@ -1008,7 +913,7 @@ export function App() {
                   {exportError && <div className="error-banner" style={{ marginTop: 12 }}>{exportError}</div>}
 
                   {lastExport && (
-                    <div className="success-banner" style={{ marginTop: 12, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+                    <div className="success-banner" style={{ marginTop: 12 }}>
                       <span>
                         File <strong>{lastExport.filename}</strong> berhasil dibuat.{" "}
                         <a
@@ -1019,13 +924,6 @@ export function App() {
                           Unduh ulang
                         </a>
                       </span>
-                      <button
-                        type="button"
-                        className="primary-btn"
-                        onClick={() => setStep("hasil")}
-                      >
-                        Lihat Layout Hasil Export →
-                      </button>
                     </div>
                   )}
 
@@ -1053,56 +951,6 @@ export function App() {
                 </section>
               </div>
             )}
-          </div>
-        )}
-
-        {/* STEP 6: HASIL EXPORT */}
-        {step === "hasil" && (
-          <div className="page-container">
-            <h1 className="page-title">Hasil Export</h1>
-            <p className="page-subtitle">
-              Pilih file <code>.dxf</code> atau <code>.dwg</code> hasil export untuk melihat pratinjau layout poligon CAD-nya.
-            </p>
-            {activeCandidate && isActiveCalibrated && activeAreaM2 !== null && activeScaleMPerPx !== null && (
-              <div className="card" style={{ marginBottom: 16 }}>
-                <h2 className="section-heading">Ringkasan Kalibrasi Aktif ({activeIndexLabel})</h2>
-                <div className="table-wrap">
-                  <table className="data-table compact">
-                    <thead>
-                      <tr>
-                        <th>ID</th>
-                        <th>Luas (m²)</th>
-                        <th>Luas resmi (m²)</th>
-                        <th>Selisih</th>
-                        <th>Skala (m/px)</th>
-                        <th>File terakhir</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td>{activeIndexLabel}</td>
-                        <td>{formatAreaM2(activeAreaM2)} m²</td>
-                        <td>
-                          {activeCal.officialAreaM2 !== null
-                            ? `${formatAreaM2(activeCal.officialAreaM2)} m²`
-                            : "—"}
-                        </td>
-                        <td>
-                          {activeDiffInfo
-                            ? `${formatSignedDiffM2(activeDiffInfo.diffM2)} m² (${formatPercentId(activeDiffInfo.diffPercent)}%)`
-                            : "—"}
-                        </td>
-                        <td>{formatScaleMPerPx(activeScaleMPerPx, 4)}</td>
-                        <td>{lastExport ? lastExport.filename : "—"}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-            <div className="card">
-              <ExportPreviewLayout />
-            </div>
           </div>
         )}
       </main>
