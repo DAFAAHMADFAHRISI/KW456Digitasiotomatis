@@ -1,6 +1,11 @@
 import { useState, type ChangeEvent } from "react";
 import { apiClient } from "../api/client";
 import type { ExportPreviewResponse } from "../types/geospatial";
+import {
+  formatAreaM2,
+  formatScaleMPerPx,
+  formatSignedDiffM2,
+} from "../utils/geospatialCalc";
 
 export function ExportPreviewLayout() {
   const [preview, setPreview] = useState<ExportPreviewResponse | null>(null);
@@ -89,6 +94,33 @@ export function ExportPreviewLayout() {
       </div>
 
       {error && <div className="alert-err">{error}</div>}
+
+      {preview && preview.polygons.length > 0 && preview.polygons[0].area_sqm !== null && (
+        <div className="calibration-summary-box" style={{ marginBottom: 12 }}>
+          <div className="cal-summary-row">
+            <span>Luas terukur:</span>
+            <strong>{formatAreaM2(preview.polygons[0].area_sqm)} m²</strong>
+          </div>
+          {preview.polygons[0].official_area_sqm != null && (
+            <div className="cal-summary-row">
+              <span>Luas resmi:</span>
+              <strong>{formatAreaM2(preview.polygons[0].official_area_sqm)} m²</strong>
+            </div>
+          )}
+          {preview.polygons[0].diff_sqm != null && (
+            <div className="cal-summary-row">
+              <span>Selisih:</span>
+              <strong>{formatSignedDiffM2(preview.polygons[0].diff_sqm)} m²</strong>
+            </div>
+          )}
+          {preview.polygons[0].scale_m_per_px != null && (
+            <div className="cal-summary-row">
+              <span>Skala:</span>
+              <span>{formatScaleMPerPx(preview.polygons[0].scale_m_per_px, 4)} m/px</span>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="export-preview-pane">
         {preview ? (

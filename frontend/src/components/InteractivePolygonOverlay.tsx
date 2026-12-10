@@ -6,6 +6,7 @@ import {
   isPolygonValid, nearestVertex, polygonLabelPoint, samePoint, type ImagePoint,
 } from "../utils/digitizingGeometry";
 
+
 type EditMode = "move" | "add" | "delete" | "pick" | "draw" | "view";
 type AddResult = "added" | "duplicate";
 type History = { undo: ImagePoint[][]; redo: ImagePoint[][] };
@@ -15,7 +16,7 @@ type Gesture = { id: number; start: ImagePoint; moved: boolean } & (
   | { kind: "pan"; offset: ImagePoint; selectId?: number }
   | { kind: "click"; mode: EditMode; midpoint?: number }
 );
-
+        
 interface InteractivePolygonOverlayProps {
   imageUrl: string;
   overlayImageUrl?: string;
@@ -24,11 +25,13 @@ interface InteractivePolygonOverlayProps {
   candidates: DetectedObjectItem[];
   activeId: number | null;
   onSelectActiveId: (id: number) => void;
+
   points: ImagePoint[];
   initialPoints: ImagePoint[];
   onChangePoints: (nextPoints: ImagePoint[]) => void;
   onAddPolygon: (pts: ImagePoint[]) => AddResult;
   onDeletePolygon: () => void;
+  onAddPolygon?: (nextPoints: [number, number][]) => void;
   onNextStep: () => void;
   onExport: () => void;
 }
@@ -148,7 +151,7 @@ export function InteractivePolygonOverlay({
     setSelectedVertex(-1);
     setSnap(null);
   }, [activeId]);
-
+    
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
@@ -618,6 +621,46 @@ export function InteractivePolygonOverlay({
               <div className="metric-box"><div className="metric-label">Vertex</div><div className="metric-value">{displayPoints.length}</div></div>
               <div className="metric-box"><div className="metric-label">Luas (px²)</div><div className="metric-value">{Math.round(computePixelArea(displayPoints)).toLocaleString("en-US")}</div></div>
             </div>
+
+            {!isCalibrated ? (
+              <div className="uncalibrated-note">
+                Belum dikalibrasi, masukkan luas resmi
+              </div>
+            ) : (
+              officialAreaM2 !== null &&
+              diffInfo !== null &&
+              metersPerPixel !== null && (
+                <div className="calibration-summary-box">
+                  <div className="cal-summary-row">
+                    <span>Luas resmi:</span>
+                    <strong>{formatAreaM2(officialAreaM2)} m²</strong>
+                  </div>
+                  <div className={`cal-summary-row cal-diff-${diffInfo.status}`}>
+                    <span>Selisih:</span>
+                    <strong>
+                      {formatSignedDiffM2(diffInfo.diffM2)} m² (
+                      {formatPercentId(diffInfo.diffPercent)}%)
+                    </strong>
+                  </div>
+                  <div className="cal-summary-row">
+                    <span>Skala:</span>
+                    <span>{formatScaleMPerPx(metersPerPixel, 4)} m/px</span>
+                  </div>
+                  {showSideLengths && sideLengthsM.length > 0 && (
+                    <div className="cal-sides-list">
+                      <span>Panjang sisi:</span>
+                      <div className="cal-sides-chips">
+                        {sideLengthsM.map((lenM, idx) => (
+                          <span key={idx} className="cal-side-chip">
+                            S{idx + 1}: {formatMeter(lenM)} m
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            )}
           </div>
           <div className="editor-controls-card">
             <div className="action-grid-2x2">

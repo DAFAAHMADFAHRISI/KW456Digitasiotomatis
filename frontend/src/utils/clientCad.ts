@@ -1,3 +1,4 @@
+
 import type { ExportPreviewResponse } from "../types/geospatial";
 
 export async function parseDxfFileInBrowser(
@@ -6,6 +7,10 @@ export async function parseDxfFileInBrowser(
   const text = await file.text();
   const tokens = text.split(/\r?\n/).map((l) => l.trim());
   const polygons: ExportPreviewResponse["polygons"] = [];
+  let parsedArea: number | null = null;
+  let parsedOfficialArea: number | null = null;
+  let parsedDiff: number | null = null;
+  let parsedScale: number | null = null;
 
   for (let i = 0; i < tokens.length - 1; i += 2) {
     if (tokens[i] === "0" && tokens[i + 1] === "LWPOLYLINE") {
@@ -27,12 +32,16 @@ export async function parseDxfFileInBrowser(
         pts.push(pts[0]);
         polygons.push({
           label: `CAD-${polygons.length + 1}`,
-          area_sqm: null,
+          area_sqm: parsedArea,
+          official_area_sqm: parsedOfficialArea,
+          diff_sqm: parsedDiff,
+          scale_m_per_px: parsedScale,
           points: pts,
         });
       }
     }
   }
+
 
   const bounds = polygons.length ? { min_x: Infinity, min_y: Infinity, max_x: -Infinity, max_y: -Infinity }
     : { min_x: 0, min_y: 0, max_x: 1, max_y: 1 };

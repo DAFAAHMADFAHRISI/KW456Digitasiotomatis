@@ -8,9 +8,28 @@ import type {
   ExportFormat,
   ExportResponse,
   ParcelAttributes,
+  PolygonCalibration,
   UploadDigitizeResponse,
   WorkflowStep,
 } from "./types/geospatial";
+import {
+  computeAreaDiff,
+  computeMetersPerPixel,
+  computePixelArea,
+  convertPixelAreaToM2,
+  formatAreaM2,
+  formatPercentId,
+  formatScaleMPerPx,
+  formatSignedDiffM2,
+  parsePositiveDecimal,
+} from "./utils/geospatialCalc";
+
+const EMPTY_CALIBRATION: PolygonCalibration = {
+  officialAreaInput: "",
+  officialAreaM2: null,
+  metersPerPixel: null,
+  isLocked: false,
+};
 
 const STEPS: { id: WorkflowStep; label: string }[] = [
   { id: "digitasi", label: "Digitasi Otomatis" },
@@ -184,11 +203,28 @@ export function App() {
 
   function handleUpdateActivePoints(nextPoints: [number, number][]) {
     if (!activeCandidate) return;
+    const targetId = activeCandidate.id;
     setCandidates((prev) =>
       prev.map((item) =>
         item.id === activeCandidate.id ? { ...item, pixel_points: nextPoints, pixel_area: computePixelArea(nextPoints) } : item
       )
     );
+    const nextPxArea = computePixelArea(nextPoints);
+    setCalibrationsById((prev) => {
+      const current = prev[targetId];
+      if (!current || current.isLocked) return prev;
+      const nextScale =
+        current.officialAreaM2 !== null && nextPxArea > 0
+          ? computeMetersPerPixel(current.officialAreaM2, nextPxArea)
+          : null;
+      return {
+        ...prev,
+        [targetId]: {
+          ...current,
+          metersPerPixel: nextScale,
+        },
+      };
+    });
   }
 
   function handleAddPickedPolygon(result: ImagePoint[]): "added" | "duplicate" {
@@ -224,8 +260,14 @@ export function App() {
 
   function handleDeleteActivePolygon() {
     if (!activeCandidate) return;
-    const remaining = candidates.filter((c) => c.id !== activeCandidate.id);
+    const removedId = activeCandidate.id;
+    const remaining = candidates.filter((c) => c.id !== removedId);
     setCandidates(remaining);
+    setCalibrationsById((prev) => {
+      const next = { ...prev };
+      delete next[removedId];
+      return next;
+    });
     setActiveId(remaining.length > 0 ? remaining[0].id : null);
     if (exportSelection?.has(activeCandidate.id)) {
       const updated = new Set(exportSelection);
@@ -286,7 +328,6 @@ export function App() {
   }
 
   const epsgNumber = projectedCrs.replace("EPSG:", "");
-
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -364,6 +405,7 @@ export function App() {
                   onChangePoints={handleUpdateActivePoints}
                   onAddPolygon={handleAddPickedPolygon}
                   onDeletePolygon={handleDeleteActivePolygon}
+                  onAddPolygon={handleAddPolygon}
                   onNextStep={() => setStep("kalibrasi")}
                   onExport={() => setStep("export")}
                 />
@@ -565,8 +607,10 @@ export function App() {
                           <th>ID</th>
                           <th>Vertex</th>
                           <th>Luas (m²)</th>
+                          <th>Luas resmi (m²)</th>
+                          <th>Selisih</th>
                           <th>Sumber</th>
-                          <th>Skala</th>
+                          <th>Skala (m/px)</th>
                           <th>EPSG</th>
                           <th>Status</th>
                           <th>Nama pemilik</th>

@@ -9,28 +9,10 @@ import { parseDxfFileInBrowser } from "../utils/clientCad";
 import type { BrowserExportResult } from "../utils/browserExport";
 
 export const API_BASE_URL: string = "";
-
-function isLocalBackend(): boolean {
-  if (typeof window === "undefined") return false;
-  const host = window.location.hostname;
-  return host === "localhost" || host === "127.0.0.1";
-}
-
-function isJsonResponse(res: Response): boolean {
-  const ct = res.headers.get("content-type") || "";
-  return ct.includes("application/json");
 }
 
 export const apiClient = {
   getHealth: async (): Promise<HealthResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const res = await fetch(`${API_BASE_URL}/health`);
-        if (res.ok && isJsonResponse(res)) return res.json();
-      } catch {
-        // Static hosting fallback
-      }
-    }
     return { status: "ok", mode: "browser" };
   },
 
@@ -136,21 +118,6 @@ export const apiClient = {
   },
 
   previewUploadedCad: async (file: File): Promise<ExportPreviewResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const formData = new FormData();
-        formData.append("file", file);
-        const res = await fetch(`${API_BASE_URL}/api/exports/preview-upload`, {
-          method: "POST",
-          body: formData,
-        });
-        if (res.ok && isJsonResponse(res)) {
-          return res.json();
-        }
-      } catch {
-        // Static hosting fallback
-      }
-    }
     return parseDxfFileInBrowser(file);
   },
 };
