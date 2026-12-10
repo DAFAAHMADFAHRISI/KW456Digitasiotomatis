@@ -52,6 +52,25 @@ export interface ParcelAttributes {
   keterangan: string;
 }
 
+export interface ExportParcel {
+  parcel_id: number;
+  k_id: string;
+  pixel_points: [number, number][];
+  official_area_m2?: number;
+  attributes: ParcelAttributes;
+}
+
+export interface BatchExportPayload {
+  parcels: ExportParcel[];
+  reference_pixel: [number, number];
+  meters_per_pixel: number;
+  projected_crs: string;
+  custom_filename: string;
+  export_format: ExportFormat;
+  anchor_x: number | null;
+  anchor_y: number | null;
+}
+
 export interface ExportResponse {
   requested_format: string;
   actual_format: string;

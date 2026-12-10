@@ -1,6 +1,7 @@
 """Stateless CAD (DXF/DWG) and GIS (GeoJSON/Shapefile/GeoPackage) export service."""
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -11,8 +12,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import ezdxf
+from ezdxf import bbox
 import geopandas as gpd
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 from shapely.geometry import Polygon, mapping
 
 
@@ -27,6 +29,15 @@ class CadExportResult:
     actual_format: str
     filename: str
     note: Optional[str] = None
+
+
+@dataclass
+class ParcelForExport:
+    parcel_id: int
+    k_id: str
+    pixel_points: List[Tuple[float, float]]
+    attributes: Dict[str, str]
+    official_area_m2: Optional[float] = None
 
 
 def _find_oda_converter() -> Optional[Path]:
@@ -50,11 +61,12 @@ def get_provisional_origin(target_projected_crs: str = "EPSG:23836") -> Tuple[fl
 
 
 def pixels_to_projected_polygon(
-    pixel_points: List[Tuple[int, int]],
+    pixel_points: List[Tuple[float, float]],
     meters_per_pixel: float = 0.25,
     target_projected_crs: str = "EPSG:23835",
     anchor_x: Optional[float] = None,
     anchor_y: Optional[float] = None,
+    reference_pixel: Optional[Tuple[float, float]] = None,
 ) -> Polygon:
     """Convert pixel polygon vertices into a Shapely Polygon in projected meters."""
     if len(pixel_points) < 3:
@@ -65,7 +77,7 @@ def pixels_to_projected_polygon(
     else:
         origin_x, origin_y = float(anchor_x), float(anchor_y)
 
-    ref_px, ref_py = pixel_points[0]
+    ref_px, ref_py = reference_pixel if reference_pixel is not None else pixel_points[0]
     coords: List[Tuple[float, float]] = []
     for px, py in pixel_points:
         mx = origin_x + (float(px) - float(ref_px)) * meters_per_pixel
@@ -75,6 +87,132 @@ def pixels_to_projected_polygon(
     if coords[0] != coords[-1]:
         coords.append(coords[0])
     return Polygon(coords)
+
+
+def _save_parcel_dxf(doc, path: Path) -> None:
+    """Frame the projected parcels in model space, without translating their vertices."""
+    model = doc.modelspace()
+    boundaries = bbox.extents(model.query("LWPOLYLINE"))
+    if not boundaries.has_data:
+        raise ValueError("Tidak ada batas bidang untuk ditampilkan di DXF.")
+    model.reset_extents(boundaries.extmin, boundaries.extmax)
+    # ezdxf skips zero vectors when copying layout extents into the header.
+    doc.header["$EXTMIN"] = boundaries.extmin
+    doc.header["$EXTMAX"] = boundaries.extmax
+    doc.header["$TILEMODE"] = 1
+    doc.set_modelspace_vport(
+        height=1.2 * max(boundaries.size.x, boundaries.size.y), center=boundaries.center.xy,
+        dxfattribs={"aspect_ratio": 1.0},
+    )
+    doc.saveas(path)
+
+
+def export_parcel_batch(
+    parcels: List[ParcelForExport],
+    export_format: str,
+    output_dir: Path,
+    filename_stem: str,
+    meters_per_pixel: float,
+    target_projected_crs: str,
+    reference_pixel: Tuple[float, float],
+    anchor_x: Optional[float],
+    anchor_y: Optional[float],
+    extra_output_dir: Path,
+) -> CadExportResult:
+    """Export one dataset, using a common pixel origin for all its polygons."""
+    crs = CRS.from_user_input(target_projected_crs)
+    if not crs.is_projected or any(axis.unit_conversion_factor != 1 for axis in crs.axis_info):
+        raise ValueError("Gunakan CRS proyeksi dengan satuan meter.")
+    if anchor_x is None or anchor_y is None:
+        anchor_x, anchor_y = get_provisional_origin(target_projected_crs)
+
+    def records():
+        ids, labels = set(), set()
+        for parcel in parcels:
+            if parcel.parcel_id in ids or parcel.k_id in labels:
+                raise ValueError(f"Identitas bidang {parcel.k_id} duplikat.")
+            ids.add(parcel.parcel_id)
+            labels.add(parcel.k_id)
+            if len(set(parcel.pixel_points)) != len(parcel.pixel_points):
+                raise ValueError(f"Geometri {parcel.k_id} memiliki vertex duplikat.")
+            poly = pixels_to_projected_polygon(
+                parcel.pixel_points, meters_per_pixel, target_projected_crs,
+                anchor_x, anchor_y, reference_pixel,
+            )
+            if not poly.is_valid or not math.isfinite(poly.area) or not poly.area:
+                raise ValueError(f"Geometri {parcel.k_id} tidak valid.")
+            attrs = {k: v.strip() for k, v in parcel.attributes.items() if v.strip()}
+            if export_format == "shapefile":
+                for key, value in attrs.items():
+                    if len(value.encode("utf-8")) > 254:
+                        raise ValueError(f"{parcel.k_id}: atribut {key} melebihi batas Shapefile (254 byte). Gunakan GeoJSON atau GeoPackage.")
+            yield poly, {
+                **attrs, "id": parcel.k_id, "parcel_id": parcel.parcel_id,
+                "crs": target_projected_crs,
+                "luas_m2": round(poly.area if parcel.official_area_m2 is None else parcel.official_area_m2, 2),
+            }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    extra_output_dir.mkdir(parents=True, exist_ok=True)
+    suffix = {"geojson": ".geojson", "geopackage": ".gpkg", "dxf": ".dxf", "shapefile": "_shp.zip"}[export_format]
+    filename = filename_stem + suffix
+    with tempfile.TemporaryDirectory(dir=output_dir) as tmpdir:
+        tmp = Path(tmpdir) / filename
+        if export_format == "geojson":
+            metadata = {
+                "type": "FeatureCollection", "name": filename_stem,
+                "crs": {"type": "name", "properties": {"name": target_projected_crs}},
+            }
+            with tmp.open("w", encoding="utf-8") as out:
+                out.write(json.dumps(metadata)[:-1] + ',"features":[')
+                separator = ""
+                for poly, props in records():
+                    out.write(separator)
+                    json.dump({"type": "Feature", "geometry": mapping(poly), "properties": props}, out, ensure_ascii=False, allow_nan=False)
+                    separator = ","
+                out.write("]}")
+        elif export_format == "dxf":
+            doc = ezdxf.new("R2010", units=6)  # meters
+            doc.layers.add("PARCEL_INFO", color=7)
+            msp = doc.modelspace()
+            for poly, props in records():
+                layer = f"PARCEL_{props['id']}"
+                doc.layers.add(layer, color=5)
+                msp.add_lwpolyline(list(poly.exterior.coords)[:-1], close=True, dxfattribs={"layer": layer})
+                lines = []
+                for key, value in props.items():
+                    escaped = _escape_mtext(str(value))
+                    lines.append(f"{key}: {escaped}")
+                msp.add_mtext("\\P".join(lines), dxfattribs={
+                    "layer": "PARCEL_INFO", "char_height": max(0.6, (poly.area ** 0.5) * 0.04),
+                }).set_location((poly.centroid.x, poly.centroid.y))
+            _save_parcel_dxf(doc, tmp)
+        else:
+            rows, geometry = [], []
+            for poly, props in records():
+                rows.append(props)
+                geometry.append(poly)
+            frame = gpd.GeoDataFrame(rows, geometry=geometry, crs=crs)
+            if export_format == "geopackage":
+                frame.to_file(tmp, driver="GPKG", layer="bidang_tanah", index=False)
+            else:
+                shp_dir = Path(tmpdir) / "shapefile"
+                shp_dir.mkdir()
+                frame.rename(columns={"nama_pemilik": "nama_pemil"}).to_file(
+                    shp_dir / f"{filename_stem}.shp", driver="ESRI Shapefile", encoding="UTF-8", index=False,
+                )
+                with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as archive:
+                    for part in sorted(shp_dir.iterdir()):
+                        archive.write(part, arcname=part.name)
+
+        shutil.copy2(tmp, extra_output_dir / filename)
+        tmp.replace(output_dir / filename)
+    return CadExportResult(output_dir / filename, export_format, filename)
+
+
+def _escape_mtext(value: str) -> str:
+    return (value.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+            .replace("\r\n", "\\P").replace("\r", "\\P").replace("\n", "\\P"))
 
 
 def export_parcel_data(
@@ -172,7 +310,7 @@ def export_parcel_data(
         )
 
     if fmt in ("dxf", "dwg"):
-        doc = ezdxf.new("R2010")
+        doc = ezdxf.new("R2010", units=6)
         msp = doc.modelspace()
         doc.layers.add("PARCEL_BOUNDARY", color=5)  # Blue
         doc.layers.add("PARCEL_INFO", color=7)
@@ -192,7 +330,7 @@ def export_parcel_data(
             mtext.set_location((centroid.x, centroid.y))
 
         dxf_path = output_dir / f"{filename_stem}.dxf"
-        doc.saveas(str(dxf_path))
+        _save_parcel_dxf(doc, dxf_path)
 
         if fmt == "dxf":
             _mirror_to_extra(dxf_path)
@@ -266,7 +404,7 @@ def export_polygon_to_cad(
             file_path=out_path, actual_format="geojson", filename=out_path.name
         )
 
-    doc = ezdxf.new("R2010")
+    doc = ezdxf.new("R2010", units=6)
     msp = doc.modelspace()
     doc.layers.add("PARCEL_BOUNDARY", color=5)
 
@@ -285,7 +423,7 @@ def export_polygon_to_cad(
         )
 
     dxf_path = output_dir / f"{filename_stem}.dxf"
-    doc.saveas(str(dxf_path))
+    _save_parcel_dxf(doc, dxf_path)
 
     return CadExportResult(
         file_path=dxf_path,

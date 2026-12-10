@@ -1,7 +1,7 @@
-import * as turf from "@turf/turf";
 import JSZip from "jszip";
 import proj4 from "proj4";
-import type { ParcelAttributes } from "../types/geospatial";
+import type { BatchExportPayload } from "../types/geospatial";
+import { computePixelArea, isPolygonValid } from "./digitizingGeometry";
 
 const SAMPANG_LON = 113.2394;
 const SAMPANG_LAT = -7.1872;
@@ -43,253 +43,155 @@ export function getProvisionalOriginSampang(projectedCrs: string): [number, numb
   return [x, y];
 }
 
-export function pixelsToProjectedRing(
-  pixelPoints: [number, number][],
-  metersPerPixel: number,
-  projectedCrs: string,
-  anchorX?: number | null,
-  anchorY?: number | null
-): { ring: [number, number][]; areaM2: number; centroid: [number, number] } {
-  const [originX, originY] =
-    anchorX != null && anchorY != null
-      ? [Number(anchorX), Number(anchorY)]
-      : getProvisionalOriginSampang(projectedCrs);
+type Point = [number, number];
+export type ProjectedParcel = {
+  ring: Point[];
+  properties: Record<string, string | number> & { id: string; parcel_id: number; crs: string; luas_m2: number };
+};
 
-  const [refX, refY] = pixelPoints[0] ?? [0, 0];
-  const ring: [number, number][] = pixelPoints.map(([px, py]) => [
-    originX + (px - refX) * metersPerPixel,
-    originY - (py - refY) * metersPerPixel,
-  ]);
-  if (ring.length > 0) {
-    const [fx, fy] = ring[0];
-    const [lx, ly] = ring[ring.length - 1];
-    if (fx !== lx || fy !== ly) ring.push([fx, fy]);
+export function* projectParcels(payload: BatchExportPayload): Generator<ProjectedParcel> {
+  const { anchor_x, anchor_y, meters_per_pixel: scale, projected_crs: crs, reference_pixel: [refX, refY] } = payload;
+  if (!CRS_DEFS[crs] || !Number.isFinite(scale) || scale <= 0 || ![refX, refY].every(Number.isFinite) ||
+      (anchor_x === null) !== (anchor_y === null) || (anchor_x !== null && ![anchor_x, anchor_y].every(Number.isFinite))) {
+    throw new Error("CRS, skala, atau koordinat acuan tidak valid.");
   }
-
-  // Planar shoelace area in m^2 (exact in projected meters) and centroid
-  let twiceArea = 0;
-  let cx = 0;
-  let cy = 0;
-  for (let i = 0; i < ring.length - 1; i++) {
-    const [x0, y0] = ring[i];
-    const [x1, y1] = ring[i + 1];
-    const cross = x0 * y1 - x1 * y0;
-    twiceArea += cross;
-    cx += (x0 + x1) * cross;
-    cy += (y0 + y1) * cross;
-  }
-  const areaM2 = Math.round((Math.abs(twiceArea) / 2) * 100) / 100;
-  const centroid: [number, number] =
-    Math.abs(twiceArea) > 1e-6
-      ? [cx / (3 * twiceArea), cy / (3 * twiceArea)]
-      : [originX, originY];
-
-  // Validate geometry via Turf (ensure valid ring orientation / no NaN)
-  if (ring.length >= 4) {
-    const turfPoly = turf.polygon([ring]);
-    void turf.kinks(turfPoly);
-  }
-
-  return { ring, areaM2, centroid };
-}
-
-function collectCleanAttrs(attributes?: ParcelAttributes): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!attributes) return out;
-  for (const [k, v] of Object.entries(attributes)) {
-    const trimmed = (v || "").trim();
-    if (trimmed) out[k] = trimmed;
-  }
-  return out;
-}
-
-export function buildBrowserGeoJson(
-  pixelPoints: [number, number][],
-  metersPerPixel: number,
-  projectedCrs: string,
-  stem: string,
-  anchorX?: number | null,
-  anchorY?: number | null,
-  attributes?: ParcelAttributes
-): string {
-  const { ring, areaM2 } = pixelsToProjectedRing(
-    pixelPoints,
-    metersPerPixel,
-    projectedCrs,
-    anchorX,
-    anchorY
-  );
-  const props: Record<string, string | number> = {
-    id: "K1",
-    crs: projectedCrs,
-    luas_m2: areaM2,
-    ...collectCleanAttrs(attributes),
-  };
-
-  return JSON.stringify(
-    {
-      type: "FeatureCollection",
-      name: stem,
-      crs: { type: "name", properties: { name: projectedCrs } },
-      features: [
-        {
-          type: "Feature",
-          geometry: { type: "Polygon", coordinates: [ring] },
-          properties: props,
-        },
-      ],
-    },
-    null,
-    2
-  );
-}
-
-/**
- * Ensure clockwise outer ring per ESRI Shapefile specification.
- */
-function ensureClockwise(ring: [number, number][]): [number, number][] {
-  let sum = 0;
-  for (let i = 0; i < ring.length - 1; i++) {
-    sum += (ring[i + 1][0] - ring[i][0]) * (ring[i + 1][1] + ring[i][1]);
-  }
-  return sum >= 0 ? ring : [...ring].reverse();
-}
-
-export async function buildBrowserShapefileZip(
-  pixelPoints: [number, number][],
-  metersPerPixel: number,
-  projectedCrs: string,
-  stem: string,
-  anchorX?: number | null,
-  anchorY?: number | null,
-  attributes?: ParcelAttributes
-): Promise<Blob> {
-  const { ring: rawRing, areaM2 } = pixelsToProjectedRing(
-    pixelPoints,
-    metersPerPixel,
-    projectedCrs,
-    anchorX,
-    anchorY
-  );
-  const ring = ensureClockwise(rawRing);
-  const xs = ring.map((p) => p[0]);
-  const ys = ring.map((p) => p[1]);
-  const minX = Math.min(...xs);
-  const minY = Math.min(...ys);
-  const maxX = Math.max(...xs);
-  const maxY = Math.max(...ys);
-
-  // Build .shp (Polygon = 5)
-  const numParts = 1;
-  const numPoints = ring.length;
-  const contentWords = 22 + 2 * numParts + 8 * numPoints; // 16-bit words
-  const shpBuf = new ArrayBuffer(100 + 8 + contentWords * 2);
-  const shpView = new DataView(shpBuf);
-
-  // SHP Header (100 bytes)
-  shpView.setInt32(0, 9994, false);
-  shpView.setInt32(24, (100 + 8 + contentWords * 2) / 2, false);
-  shpView.setInt32(28, 1000, true);
-  shpView.setInt32(32, 5, true); // Polygon
-  shpView.setFloat64(36, minX, true);
-  shpView.setFloat64(44, minY, true);
-  shpView.setFloat64(52, maxX, true);
-  shpView.setFloat64(60, maxY, true);
-
-  // Record 1 Header
-  shpView.setInt32(100, 1, false);
-  shpView.setInt32(104, contentWords, false);
-
-  // Record 1 Content
-  let off = 108;
-  shpView.setInt32(off, 5, true); off += 4;
-  shpView.setFloat64(off, minX, true); off += 8;
-  shpView.setFloat64(off, minY, true); off += 8;
-  shpView.setFloat64(off, maxX, true); off += 8;
-  shpView.setFloat64(off, maxY, true); off += 8;
-  shpView.setInt32(off, numParts, true); off += 4;
-  shpView.setInt32(off, numPoints, true); off += 4;
-  shpView.setInt32(off, 0, true); off += 4; // Part 0 starts at 0
-  for (const [x, y] of ring) {
-    shpView.setFloat64(off, x, true); off += 8;
-    shpView.setFloat64(off, y, true); off += 8;
-  }
-
-  // Build .shx (100 byte header + 8 byte record)
-  const shxBuf = new ArrayBuffer(108);
-  const shxView = new DataView(shxBuf);
-  new Uint8Array(shxBuf, 0, 100).set(new Uint8Array(shpBuf, 0, 100));
-  shxView.setInt32(24, 54, false); // (100 + 8) / 2
-  shxView.setInt32(100, 50, false); // offset 100 bytes = 50 words
-  shxView.setInt32(104, contentWords, false);
-
-  // Build .dbf (dBASE III)
-  const cleanAttrs = collectCleanAttrs(attributes);
-  const fields: { name: string; type: "C" | "N"; len: number; dec: number; val: string }[] = [
-    { name: "id", type: "C", len: 10, dec: 0, val: "K1" },
-    { name: "luas_m2", type: "N", len: 14, dec: 2, val: areaM2.toFixed(2) },
-  ];
-  for (const [k, v] of Object.entries(cleanAttrs)) {
-    fields.push({
-      name: k.slice(0, 10),
-      type: "C",
-      len: Math.min(254, Math.max(10, v.length + 2)),
-      dec: 0,
-      val: v,
-    });
-  }
-
-  const encoder = new TextEncoder();
-  const headerLen = 32 + fields.length * 32 + 1;
-  const recordLen = 1 + fields.reduce((s, f) => s + f.len, 0);
-  const dbfBuf = new ArrayBuffer(headerLen + recordLen + 1);
-  const dbfBytes = new Uint8Array(dbfBuf);
-  const dbfView = new DataView(dbfBuf);
-
-  dbfBytes[0] = 3; // dBASE III
-  const now = new Date();
-  dbfBytes[1] = now.getFullYear() - 1900;
-  dbfBytes[2] = now.getMonth() + 1;
-  dbfBytes[3] = now.getDate();
-  dbfView.setUint32(4, 1, true); // 1 record
-  dbfView.setUint16(8, headerLen, true);
-  dbfView.setUint16(10, recordLen, true);
-
-  let fOff = 32;
-  for (const f of fields) {
-    const nameBytes = encoder.encode(f.name);
-    dbfBytes.set(nameBytes.slice(0, 11), fOff);
-    dbfBytes[fOff + 11] = f.type.charCodeAt(0);
-    dbfBytes[fOff + 16] = f.len;
-    dbfBytes[fOff + 17] = f.dec;
-    fOff += 32;
-  }
-  dbfBytes[headerLen - 1] = 0x0d;
-
-  // Record 1
-  let rOff = headerLen;
-  dbfBytes[rOff++] = 0x20; // active record
-  for (const f of fields) {
-    const fieldSlice = dbfBytes.subarray(rOff, rOff + f.len);
-    fieldSlice.fill(0x20);
-    const valBytes = encoder.encode(f.val).slice(0, f.len);
-    if (f.type === "N") {
-      fieldSlice.set(valBytes, f.len - valBytes.length);
-    } else {
-      fieldSlice.set(valBytes, 0);
+  if (!payload.parcels.length) throw new Error("Pilih minimal satu bidang.");
+  const [originX, originY] = anchor_x !== null && anchor_y !== null ? [anchor_x, anchor_y] : getProvisionalOriginSampang(crs);
+  const ids = new Set<number>();
+  const labels = new Set<string>();
+  for (const parcel of payload.parcels) {
+    const { k_id: id, parcel_id, pixel_points, official_area_m2 } = parcel;
+    if (!Number.isSafeInteger(parcel_id) || parcel_id < 0 || !/^K\d{1,19}$/.test(id)) throw new Error("Identitas bidang tidak valid.");
+    if (ids.has(parcel_id) || labels.has(id)) throw new Error(`Identitas bidang ${id} duplikat.`);
+    if (!isPolygonValid(pixel_points)) throw new Error(`Geometri ${id} tidak valid.`);
+    ids.add(parcel_id);
+    labels.add(id);
+    const ring: Point[] = pixel_points.map(([px, py]) => [originX + (px - refX) * scale, originY - (py - refY) * scale]);
+    const area = computePixelArea(ring);
+    if (ring.some((p) => !p.every(Number.isFinite)) || !Number.isFinite(area * 100) || !area) throw new Error(`Hasil proyeksi ${id} tidak valid.`);
+    if (official_area_m2 !== undefined && (!Number.isFinite(official_area_m2 * 100) || official_area_m2 < 0.01)) {
+      throw new Error(`Luas resmi ${id} tidak valid.`);
     }
-    rOff += f.len;
+    ring.push(ring[0]);
+    const attrs = Object.fromEntries(Object.entries(parcel.attributes).map(([key, value]) => [key, value.trim()]).filter(([, value]) => value));
+    yield { ring, properties: { ...attrs, id, parcel_id, crs, luas_m2: Math.round((official_area_m2 ?? area) * 100) / 100 } };
   }
-  dbfBytes[headerLen + recordLen] = 0x1a;
+}
 
-  const prjText = (CRS_DEFS[projectedCrs] ?? CRS_DEFS["EPSG:23836"]).wkt;
+export function buildBrowserGeoJson(parcels: Iterable<ProjectedParcel>, crs: string, stem: string): Blob {
+  const metadata = JSON.stringify({ type: "FeatureCollection", name: stem, crs: { type: "name", properties: { name: crs } } });
+  const parts = [metadata.slice(0, -1), ',"features":['];
+  let separator = "";
+  for (const { ring, properties } of parcels) {
+    parts.push(separator, JSON.stringify({ type: "Feature", geometry: { type: "Polygon", coordinates: [ring] }, properties }));
+    separator = ",";
+  }
+  return new Blob([...parts, "]}"], { type: "application/geo+json" });
+}
 
+type Bounds = [number, number, number, number];
+const emptyBounds = (): Bounds => [Infinity, Infinity, -Infinity, -Infinity];
+function include(bounds: Bounds, x: number, y: number) {
+  bounds[0] = Math.min(bounds[0], x);
+  bounds[1] = Math.min(bounds[1], y);
+  bounds[2] = Math.max(bounds[2], x);
+  bounds[3] = Math.max(bounds[3], y);
+}
+
+export async function buildBrowserShapefileZip(parcels: ProjectedParcel[], crs: string, stem: string): Promise<Blob> {
+  // Polygon record: 48 bytes of shape metadata plus 16 bytes per point.
+  const shp = new DataView(new ArrayBuffer(100 + parcels.reduce((n, p) => n + 56 + 16 * p.ring.length, 0)));
+  const shx = new DataView(new ArrayBuffer(100 + 8 * parcels.length));
+  const bounds = emptyBounds();
+  let offset = 100;
+  parcels.forEach(({ ring }, i) => {
+    const local = emptyBounds();
+    let winding = 0;
+    for (let j = 1; j < ring.length; j++) {
+      const [x, y] = ring[j];
+      include(local, x, y);
+      winding += (x - ring[j - 1][0]) * (y + ring[j - 1][1] - 2 * ring[0][1]);
+    }
+    include(bounds, local[0], local[1]);
+    include(bounds, local[2], local[3]);
+    const content = 48 + 16 * ring.length;
+    shx.setInt32(100 + 8 * i, offset / 2);
+    shx.setInt32(104 + 8 * i, content / 2);
+    shp.setInt32(offset, i + 1);
+    shp.setInt32(offset + 4, content / 2);
+    shp.setInt32(offset + 8, 5, true);
+    local.forEach((v, axis) => shp.setFloat64(offset + 12 + 8 * axis, v, true));
+    shp.setInt32(offset + 44, 1, true);
+    shp.setInt32(offset + 48, ring.length, true);
+    let pointOffset = offset + 56;
+    for (let j = 0; j < ring.length; j++) {
+      const [x, y] = ring[winding >= 0 ? j : ring.length - 1 - j];
+      shp.setFloat64(pointOffset, x, true);
+      shp.setFloat64(pointOffset + 8, y, true);
+      pointOffset += 16;
+    }
+    offset += 8 + content;
+  });
+  for (const view of [shp, shx]) {
+    view.setInt32(0, 9994);
+    view.setInt32(24, view.byteLength / 2);
+    view.setInt32(28, 1000, true);
+    view.setInt32(32, 5, true);
+    bounds.forEach((v, axis) => view.setFloat64(36 + 8 * axis, v, true));
+  }
+
+  const dbf = buildDbf(parcels);
   const zip = new JSZip();
-  zip.file(`${stem}.shp`, shpBuf);
-  zip.file(`${stem}.shx`, shxBuf);
-  zip.file(`${stem}.dbf`, dbfBuf);
-  zip.file(`${stem}.prj`, prjText);
+  zip.file(`${stem}.shp`, shp.buffer);
+  zip.file(`${stem}.shx`, shx.buffer);
+  zip.file(`${stem}.dbf`, dbf);
+  zip.file(`${stem}.prj`, CRS_DEFS[crs].wkt);
   zip.file(`${stem}.cpg`, "UTF-8");
+  return zip.generateAsync({ type: "blob", streamFiles: true, compression: "DEFLATE" });
+}
 
-  return zip.generateAsync({ type: "blob" });
+function buildDbf(parcels: ProjectedParcel[]) {
+  const encoder = new TextEncoder();
+  const fields = new Map<string, { name: string; len: number; decimals: number; numeric: boolean }>();
+  const format = (value: string | number, decimals: number) => typeof value === "number" ? value.toFixed(decimals) : value;
+  for (const { properties } of parcels) {
+    for (const [name, value] of Object.entries(properties)) {
+      const decimals = name === "luas_m2" ? 2 : 0;
+      const len = encoder.encode(format(value, decimals)).length;
+      if (len > 254) throw new Error(`${properties.id}: atribut ${name} melebihi batas Shapefile (254 byte). Gunakan GeoJSON atau GeoPackage.`);
+      const field = fields.get(name);
+      if (field) field.len = Math.max(field.len, len);
+      else fields.set(name, { name: name.slice(0, 10), len: Math.max(1, len), decimals, numeric: typeof value === "number" });
+    }
+  }
+  const header = 33 + 32 * fields.size;
+  const row = 1 + [...fields.values()].reduce((sum, f) => sum + f.len, 0);
+  const buffer = new ArrayBuffer(header + row * parcels.length + 1);
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const now = new Date();
+  bytes.set([3, now.getFullYear() - 1900, now.getMonth() + 1, now.getDate()]);
+  view.setUint32(4, parcels.length, true);
+  view.setUint16(8, header, true);
+  view.setUint16(10, row, true);
+  let fieldOffset = 32;
+  for (const field of fields.values()) {
+    bytes.set(encoder.encode(field.name), fieldOffset);
+    bytes[fieldOffset + 11] = field.numeric ? 78 : 67; // N or C
+    bytes[fieldOffset + 16] = field.len;
+    bytes[fieldOffset + 17] = field.decimals;
+    fieldOffset += 32;
+  }
+  bytes[header - 1] = 0x0d;
+  bytes.fill(0x20, header, bytes.length - 1);
+  parcels.forEach(({ properties }, index) => {
+    let off = header + index * row + 1;
+    for (const [key, field] of fields) {
+      const value = encoder.encode(format(properties[key] ?? "", field.decimals));
+      bytes.set(value, field.numeric ? off + field.len - value.length : off);
+      off += field.len;
+    }
+  });
+  bytes[bytes.length - 1] = 0x1a;
+  return buffer;
 }

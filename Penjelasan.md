@@ -4,7 +4,7 @@ Aplikasi web **Kantah Sampang — Digitasi Bidang Tanah** untuk mendeteksi garis
 
 Aplikasi ini mendukung dua mode jalan:
 - **Server Lokal (FastAPI + Python):** Menggunakan pemrosesan gambar `NumPy + SciPy + Pillow + Shapely` serta ekspor penuh ke GeoJSON, Shapefile (`.zip`), GeoPackage (`.gpkg`), dan DXF (`.dxf`).
-- **Hosting Statis (Netlify):** Secara otomatis menjalankan deteksi gambar dan ekspor DXF/GeoJSON langsung di browser ketika tidak ada backend Python lokal.
+- **Hosting Statis (Netlify):** Deteksi dan ekspor GeoJSON, Shapefile, serta DXF berjalan di browser. Pilihan GeoPackage menghasilkan GeoJSON dan menampilkan keterangan karena pembuatan `.gpkg` memerlukan backend Python.
 
 ---
 
@@ -53,14 +53,16 @@ KW4Digitasiotomatis/
 1. **Digitasi Otomatis & Polygon Editor**:
    - Pengguna mengunggah gambar peta bidang tanah (`.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.bmp`, `.webp`).
    - Sistem mendeteksi **1 poligon terbaik** (garis batas kuning maupun garis tinta hitam paling tebal).
-   - Langsung di halaman yang sama, pengguna melihat **Gambar Asli (Belum Didigitasi)** di sebelah kiri dan **Hasil Deteksi & Editor Poligon** di sebelah kanan, lengkap dengan kontrol **Kecerahan**, **Kontras**, **Zoom**, **Mode Edit** (`Geser vertex`, `Tambah vertex`, `Hapus vertex`, `Hanya lihat`, `Klik Titik Manual`), slider **Toleransi klik vertex**, status **VALID**, metrik `Vertex` & `Luas (px²)`, serta **Undo / Reset polygon / Perbaiki otomatis / Hapus polygon**.
+    - Gunakan **scroll** pada editor untuk zoom ke kursor. Drag area kosong pada mode **Geser vertex**, atau gunakan **Space + drag** / tombol tengah di semua mode. Gambar pembanding mengikuti tampilan editor.
+    - Geser vertex lewat hitbox 12 px. Cincin hijau berarti vertex menempel persis ke vertex bidang lain dalam toleransi 10 px. Tahan **Alt** untuk melewati snapping. **Undo / Redo** tersedia per bidang dalam editor.
+    - **Klik Titik Manual** menambah bidang. **Gambar ulang** mengganti geometri bidang aktif. Gunakan **Pilih Bidang** untuk klik beberapa bidang berturut-turut dan akhiri dengan **Selesai Pilih Bidang** atau **Escape**.
 2. **Kalibrasi & CRS**:
    - Pengguna memasukkan **Luas resmi di dokumen (m²)** agar skala `m/px` dihitung otomatis.
-   - Pengguna memilih **Zona koordinat (CRS)** (bawaan `EPSG:23836 — TM-3 zona 49.2 (DGN95) — Jawa Timur / Sampang`) dan lokasi (**Perkiraan sekitar Sampang (sementara)** atau **Isi koordinat titik acuan**), lalu klik **Terapkan kalibrasi**.
+    - Pilih **Zona koordinat (CRS)** (bawaan `EPSG:23836`) dan, jika diketahui, masukkan X/Y untuk **titik acuan piksel** yang ditampilkan. Titik acuan ini berasal dari vertex awal bidang pertama pada gambar. Lokasi tanpa X/Y memakai perkiraan Sampang. Klik **Terapkan kalibrasi** untuk menetapkan satu skala bagi seluruh gambar.
 3. **Export Data**:
-   - Pengguna dapat mengisi **Keterangan bidang (opsional)** (`Nama pemilik`, `No. Hak`, `NIB`, `Desa/Kelurahan`, `Kecamatan`, `Keterangan`).
-   - Tersedia **Pratinjau Sebelum Ekspor** berlatar transparan untuk memeriksa bentuk garis poligon dan keterangan sebelum mengunduh.
-   - Pengguna dapat mengganti **Nama file hasil export**, melihat panduan format (**QGIS**, **ArcGIS**, **AutoCAD**), lalu menekan salah satu tombol ekspor (**Buat GeoJSON**, **Buat Shapefile (.zip)**, **Buat GeoPackage**, atau **Buat DXF**). File otomatis terunduh dan tersimpan di folder `output/`.
+    - Klik **Ekspor hasil digitasi** dari editor. Di bawah pratinjau, centang bidang yang diperlukan, pilih format, lalu klik **Unduh pilihan**. Pratinjau langsung mengikuti centang. Gunakan **Unduh bidang aktif** untuk satu bidang, atau **Unduh semua bidang** jika ada beberapa bidang.
+    - Untuk mengubah bidang aktif dan mengisi atributnya, gunakan pemilih di dalam **Keterangan bidang**. Isi **Nama file** bila perlu. Setiap unduhan menghasilkan satu dataset: satu kumpulan fitur GeoJSON, satu layer Shapefile di dalam ZIP, satu layer GeoPackage, atau satu gambar DXF berisi poligon dan teks keterangan. Panduan format tersedia di bagian paling bawah. FastAPI juga menyimpan salinan di `output/`.
+    - Semua bidang pada satu gambar memakai CRS, skala, dan titik acuan yang sama, sehingga vertex bersama tetap identik. DXF menyimpan tampilan awal Model yang berpusat pada batas bidang pilihan. Untuk DXF lama yang terlihat kosong di AutoCAD, buka tab **Model**, jalankan `_ZOOM` lalu `_Extents`, atau ekspor ulang dari aplikasi. Shapefile menggunakan nama kolom maksimal 10 karakter (contoh `nama_pemil`); gunakan GeoPackage atau GeoJSON bila membutuhkan nama lengkap atau nilai teks di atas 254 byte.
 4. **Hasil Export (`POST /api/exports/preview-upload`)**:
    - Pengguna dapat memilih file `.dxf` / `.dwg` hasil ekspor untuk melihat pratinjau garis poligonnya secara terpisah pada kanvas transparan.
 

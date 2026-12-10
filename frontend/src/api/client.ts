@@ -1,14 +1,12 @@
 import type {
-  ExportFormat,
+  BatchExportPayload,
   ExportPreviewResponse,
   ExportResponse,
   HealthResponse,
-  ParcelAttributes,
   UploadDigitizeResponse,
 } from "../types/geospatial";
-import { buildDxfFromProjected, parseDxfFileInBrowser } from "../utils/clientCad";
-import { buildBrowserGeoJson, buildBrowserShapefileZip } from "../utils/clientGeo";
-import { detectImageInBrowser } from "../utils/clientVision";
+import { parseDxfFileInBrowser } from "../utils/clientCad";
+import type { BrowserExportResult } from "../utils/browserExport";
 
 export const API_BASE_URL: string = "";
 
@@ -68,6 +66,7 @@ export const apiClient = {
     }
 
     // Browser-side processing for Netlify / static hosting
+    const { detectImageInBrowser } = await import("../utils/clientVision");
     const browserRes = await detectImageInBrowser(file, metersPerPixel);
     let objs = browserRes.detected_objects.slice(0, 5);
     if (objs.length === 0) {
@@ -100,118 +99,40 @@ export const apiClient = {
     };
   },
 
-  exportData: async (payload: {
-    pixel_points: [number, number][];
-    meters_per_pixel: number;
-    projected_crs: string;
-    custom_filename?: string;
-    export_format: ExportFormat;
-    anchor_x?: number | null;
-    anchor_y?: number | null;
-    attributes?: ParcelAttributes;
-  }): Promise<ExportResponse> => {
+  exportData: async (payload: BatchExportPayload): Promise<ExportResponse> => {
     if (isLocalBackend()) {
+      let res: Response | undefined;
       try {
-        const res = await fetch(`${API_BASE_URL}/api/export`, {
+        res = await fetch(`${API_BASE_URL}/api/export/batch`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            pixel_points: payload.pixel_points,
-            meters_per_pixel: payload.meters_per_pixel,
-            projected_crs: payload.projected_crs,
-            custom_filename: payload.custom_filename,
-            export_format: payload.export_format,
-            anchor_x: payload.anchor_x ?? null,
-            anchor_y: payload.anchor_y ?? null,
-            nama_pemilik: payload.attributes?.nama_pemilik || "",
-            no_hak: payload.attributes?.no_hak || "",
-            nib: payload.attributes?.nib || "",
-            desa: payload.attributes?.desa || "",
-            kecamatan: payload.attributes?.kecamatan || "",
-            keterangan: payload.attributes?.keterangan || "",
-          }),
+          body: JSON.stringify(payload),
         });
-        if (res.ok && isJsonResponse(res)) {
-          return res.json();
-        }
-        if (res.status !== 404 && res.status !== 405 && isJsonResponse(res)) {
-          const err = await res.json().catch(() => ({ detail: "Gagal mengekspor data." }));
-          throw new Error(err.detail || "Gagal mengekspor data.");
-        }
       } catch (err) {
-        if (
-          err instanceof Error &&
-          err.message !== "Failed to fetch" &&
-          !err.message.includes("NetworkError")
-        ) {
-          throw err;
-        }
+        if (!(err instanceof TypeError)) throw err;
+      }
+      if (res?.ok && isJsonResponse(res)) return res.json();
+      if (res && !res.ok && ![404, 405].includes(res.status)) {
+        const err = await res.json().catch(() => null);
+        const detail = err?.detail;
+        const message = Array.isArray(detail) ? detail.map((item) => item.msg).join("; ") : detail;
+        throw new Error(typeof message === "string" ? message : `Server gagal mengekspor data (HTTP ${res.status}).`);
       }
     }
 
-    // Browser-side export (proj4 + Turf + JSZip Shapefile + DXF MTEXT) for Netlify
-    const cleanName =
-      (payload.custom_filename || "hasil_digitasi_bidang")
-        .trim()
-        .replace(/\.[^.]+$/, "")
-        .replace(/[^A-Za-z0-9._-]+/g, "_") || "hasil_digitasi_bidang";
-
-    if (payload.export_format === "dxf") {
-      const dxfText = buildDxfFromProjected(
-        payload.pixel_points,
-        payload.meters_per_pixel,
-        payload.projected_crs,
-        payload.anchor_x,
-        payload.anchor_y,
-        payload.attributes
-      );
-      const blob = new Blob([dxfText], { type: "application/dxf" });
-      return {
-        requested_format: "dxf",
-        actual_format: "dxf",
-        filename: `${cleanName}.dxf`,
-        download_url: URL.createObjectURL(blob),
+    return new Promise((resolve, reject) => {
+      const worker = new Worker(new URL("../utils/browserExport.worker.ts", import.meta.url), { type: "module" });
+      worker.onmessage = (e: MessageEvent<BrowserExportResult | { error: string }>) => {
+        worker.terminate();
+        if ("error" in e.data) { reject(new Error(e.data.error)); return; }
+        const { blob, ...file } = e.data;
+        resolve({ ...file, download_url: URL.createObjectURL(blob) });
       };
-    }
-
-    if (payload.export_format === "shapefile") {
-      const zipBlob = await buildBrowserShapefileZip(
-        payload.pixel_points,
-        payload.meters_per_pixel,
-        payload.projected_crs,
-        cleanName,
-        payload.anchor_x,
-        payload.anchor_y,
-        payload.attributes
-      );
-      return {
-        requested_format: "shapefile",
-        actual_format: "shapefile",
-        filename: `${cleanName}_shp.zip`,
-        download_url: URL.createObjectURL(zipBlob),
-      };
-    }
-
-    const geojsonText = buildBrowserGeoJson(
-      payload.pixel_points,
-      payload.meters_per_pixel,
-      payload.projected_crs,
-      cleanName,
-      payload.anchor_x,
-      payload.anchor_y,
-      payload.attributes
-    );
-    const blob = new Blob([geojsonText], { type: "application/geo+json" });
-    return {
-      requested_format: payload.export_format,
-      actual_format: "geojson",
-      filename: `${cleanName}.geojson`,
-      download_url: URL.createObjectURL(blob),
-      note:
-        payload.export_format === "geojson"
-          ? null
-          : "Mode static Netlify: GeoPackage diekspor sebagai GeoJSON (gunakan Shapefile .zip, GeoJSON, atau DXF).",
-    };
+      worker.onerror = () => { worker.terminate(); reject(new Error("Pemrosesan ekspor di browser gagal dimulai.")); };
+      worker.onmessageerror = () => { worker.terminate(); reject(new Error("Browser tidak dapat membaca hasil ekspor.")); };
+      try { worker.postMessage(payload); }
+      catch { worker.terminate(); reject(new Error("Data bidang tidak dapat dikirim ke pemroses ekspor.")); }
+    });
   },
 
   previewUploadedCad: async (file: File): Promise<ExportPreviewResponse> => {
