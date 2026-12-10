@@ -8,28 +8,10 @@ import type {
   ExportFormat,
   ExportResponse,
   ParcelAttributes,
-  PolygonCalibration,
   UploadDigitizeResponse,
   WorkflowStep,
 } from "./types/geospatial";
-import {
-  computeAreaDiff,
-  computeMetersPerPixel,
-  computePixelArea,
-  convertPixelAreaToM2,
-  formatAreaM2,
-  formatPercentId,
-  formatScaleMPerPx,
-  formatSignedDiffM2,
-  parsePositiveDecimal,
-} from "./utils/geospatialCalc";
-
-const EMPTY_CALIBRATION: PolygonCalibration = {
-  officialAreaInput: "",
-  officialAreaM2: null,
-  metersPerPixel: null,
-  isLocked: false,
-};
+import { computeAreaDiff, formatPercentId, formatSignedDiffM2 } from "./utils/geospatialCalc";
 
 const STEPS: { id: WorkflowStep; label: string }[] = [
   { id: "digitasi", label: "Digitasi Otomatis" },
@@ -144,6 +126,7 @@ export function App() {
   const scaleToUse = calibratedScale ?? DEFAULT_SCALE_M_PER_PX;
   const savedArea = activeCandidate ? savedAreasById[activeCandidate.id] : undefined;
   const estimatedArea = Math.round(activePixelArea * scaleToUse ** 2 * 100) / 100;
+  const areaDiff = savedArea === undefined ? null : computeAreaDiff(activePixelArea * scaleToUse ** 2, savedArea);
   const areaDraft = activeCandidate ? areaDraftsById[activeCandidate.id] : undefined;
   const areaInput = areaDraft ?? String(savedArea ?? (estimatedArea || ""));
   const enteredArea = Number(areaInput);
@@ -203,28 +186,11 @@ export function App() {
 
   function handleUpdateActivePoints(nextPoints: [number, number][]) {
     if (!activeCandidate) return;
-    const targetId = activeCandidate.id;
     setCandidates((prev) =>
       prev.map((item) =>
         item.id === activeCandidate.id ? { ...item, pixel_points: nextPoints, pixel_area: computePixelArea(nextPoints) } : item
       )
     );
-    const nextPxArea = computePixelArea(nextPoints);
-    setCalibrationsById((prev) => {
-      const current = prev[targetId];
-      if (!current || current.isLocked) return prev;
-      const nextScale =
-        current.officialAreaM2 !== null && nextPxArea > 0
-          ? computeMetersPerPixel(current.officialAreaM2, nextPxArea)
-          : null;
-      return {
-        ...prev,
-        [targetId]: {
-          ...current,
-          metersPerPixel: nextScale,
-        },
-      };
-    });
   }
 
   function handleAddPickedPolygon(result: ImagePoint[]): "added" | "duplicate" {
@@ -263,7 +229,12 @@ export function App() {
     const removedId = activeCandidate.id;
     const remaining = candidates.filter((c) => c.id !== removedId);
     setCandidates(remaining);
-    setCalibrationsById((prev) => {
+    setSavedAreasById((prev) => {
+      const next = { ...prev };
+      delete next[removedId];
+      return next;
+    });
+    setAreaDraftsById((prev) => {
       const next = { ...prev };
       delete next[removedId];
       return next;
@@ -405,7 +376,8 @@ export function App() {
                   onChangePoints={handleUpdateActivePoints}
                   onAddPolygon={handleAddPickedPolygon}
                   onDeletePolygon={handleDeleteActivePolygon}
-                  onAddPolygon={handleAddPolygon}
+                  officialAreaM2={savedArea ?? null}
+                  metersPerPixel={calibratedScale}
                   onNextStep={() => setStep("kalibrasi")}
                   onExport={() => setStep("export")}
                 />
@@ -606,7 +578,7 @@ export function App() {
                         <tr>
                           <th>ID</th>
                           <th>Vertex</th>
-                          <th>Luas (m²)</th>
+                          <th>Luas hasil hitung (m²)</th>
                           <th>Luas resmi (m²)</th>
                           <th>Selisih</th>
                           <th>Sumber</th>
@@ -625,7 +597,9 @@ export function App() {
                         <tr>
                           <td>{activeIndexLabel}</td>
                           <td>{activeCandidate.pixel_points.length}</td>
-                          <td>{areaFormat.format(savedArea ?? estimatedArea)}</td>
+                          <td>{areaFormat.format(estimatedArea)}</td>
+                          <td>{savedArea === undefined ? "—" : areaFormat.format(savedArea)}</td>
+                          <td>{areaDiff === null ? "—" : `${formatSignedDiffM2(areaDiff.diffM2)} m² (${formatPercentId(areaDiff.diffPercent)}%)`}</td>
                           <td>{uploadResult?.original_filename ?? "—"}</td>
                           <td>{scaleToUse.toFixed(4)}</td>
                           <td>{epsgNumber}</td>
