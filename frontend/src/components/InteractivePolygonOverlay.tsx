@@ -5,6 +5,10 @@ import {
   canAppendVertex, closestEdge, computePixelArea, DIGITIZING as UI,
   isPolygonValid, nearestVertex, polygonLabelPoint, samePoint, type ImagePoint,
 } from "../utils/digitizingGeometry";
+import {
+  computeAreaDiff, computeEdgeLengthsM, convertPixelAreaToM2, formatAreaM2, formatMeter,
+  formatPercentId, formatScaleMPerPx, formatSignedDiffM2,
+} from "../utils/geospatialCalc";
 
 
 type EditMode = "move" | "add" | "delete" | "pick" | "draw" | "view";
@@ -31,7 +35,8 @@ interface InteractivePolygonOverlayProps {
   onChangePoints: (nextPoints: ImagePoint[]) => void;
   onAddPolygon: (pts: ImagePoint[]) => AddResult;
   onDeletePolygon: () => void;
-  onAddPolygon?: (nextPoints: [number, number][]) => void;
+  officialAreaM2: number | null;
+  metersPerPixel: number | null;
   onNextStep: () => void;
   onExport: () => void;
 }
@@ -97,7 +102,7 @@ const OtherParcels = memo(function OtherParcels({ candidates, activeId, unit }: 
 
 export function InteractivePolygonOverlay({
   imageUrl, overlayImageUrl, imageWidth, imageHeight, candidates, activeId, onSelectActiveId,
-  points, initialPoints, onChangePoints, onAddPolygon, onDeletePolygon, onNextStep, onExport,
+  points, initialPoints, onChangePoints, onAddPolygon, onDeletePolygon, officialAreaM2, metersPerPixel, onNextStep, onExport,
 }: InteractivePolygonOverlayProps) {
   const camera = useDigitizingViewport(imageWidth, imageHeight);
   const { viewportRef, zoomAt } = camera;
@@ -134,6 +139,11 @@ export function InteractivePolygonOverlay({
     ? points.map((p, i) => i === preview.index ? preview.point : p) : points, [editMode, draft, preview, points]);
   const activeLabelPoint = useMemo(() => editMode !== "draw" && showFinalPolygon ? polygonLabelPoint(displayPoints) : null,
     [editMode, showFinalPolygon, displayPoints]);
+  const displayPixelArea = useMemo(() => computePixelArea(displayPoints), [displayPoints]);
+  const diffInfo = editMode !== "draw" && officialAreaM2 !== null && metersPerPixel !== null
+    ? computeAreaDiff(convertPixelAreaToM2(displayPixelArea, metersPerPixel), officialAreaM2) : null;
+  const sideLengthsM = useMemo(() => editMode !== "draw" && metersPerPixel !== null
+    ? computeEdgeLengthsM(displayPoints, metersPerPixel) : [], [editMode, metersPerPixel, displayPoints]);
   const unit = camera.scale ? 1 / camera.scale : 1;
   const midpoints = useMemo(() => {
     if (editMode !== "move" || !showFinalPolygon) return [];
@@ -619,22 +629,20 @@ export function InteractivePolygonOverlay({
             <div><span className={valid ? "badge-valid" : "badge-invalid"}>{valid ? "VALID" : "TIDAK VALID"}</span></div>
             <div className="metric-grid">
               <div className="metric-box"><div className="metric-label">Vertex</div><div className="metric-value">{displayPoints.length}</div></div>
-              <div className="metric-box"><div className="metric-label">Luas (px²)</div><div className="metric-value">{Math.round(computePixelArea(displayPoints)).toLocaleString("en-US")}</div></div>
+              <div className="metric-box"><div className="metric-label">Luas (px²)</div><div className="metric-value">{Math.round(displayPixelArea).toLocaleString("en-US")}</div></div>
             </div>
 
-            {!isCalibrated ? (
+            {editMode !== "draw" && (metersPerPixel === null ? (
               <div className="uncalibrated-note">
-                Belum dikalibrasi, masukkan luas resmi
+                Skala belum dikalibrasi. Tentukan bidang acuan di Kalibrasi &amp; CRS.
               </div>
             ) : (
-              officialAreaM2 !== null &&
-              diffInfo !== null &&
-              metersPerPixel !== null && (
-                <div className="calibration-summary-box">
-                  <div className="cal-summary-row">
-                    <span>Luas resmi:</span>
-                    <strong>{formatAreaM2(officialAreaM2)} m²</strong>
-                  </div>
+              <div className="calibration-summary-box">
+                <div className="cal-summary-row">
+                  <span>Luas resmi:</span>
+                  <strong>{officialAreaM2 === null ? "—" : `${formatAreaM2(officialAreaM2)} m²`}</strong>
+                </div>
+                {diffInfo && (
                   <div className={`cal-summary-row cal-diff-${diffInfo.status}`}>
                     <span>Selisih:</span>
                     <strong>
@@ -642,25 +650,25 @@ export function InteractivePolygonOverlay({
                       {formatPercentId(diffInfo.diffPercent)}%)
                     </strong>
                   </div>
-                  <div className="cal-summary-row">
-                    <span>Skala:</span>
-                    <span>{formatScaleMPerPx(metersPerPixel, 4)} m/px</span>
-                  </div>
-                  {showSideLengths && sideLengthsM.length > 0 && (
-                    <div className="cal-sides-list">
-                      <span>Panjang sisi:</span>
-                      <div className="cal-sides-chips">
-                        {sideLengthsM.map((lenM, idx) => (
-                          <span key={idx} className="cal-side-chip">
-                            S{idx + 1}: {formatMeter(lenM)} m
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                )}
+                <div className="cal-summary-row">
+                  <span>Skala:</span>
+                  <span>{formatScaleMPerPx(metersPerPixel, 4)} m/px</span>
                 </div>
-              )
-            )}
+                {sideLengthsM.length > 0 && (
+                  <div className="cal-sides-list">
+                    <span>Panjang sisi:</span>
+                    <div className="cal-sides-chips">
+                      {sideLengthsM.map((lenM, idx) => (
+                        <span key={idx} className="cal-side-chip">
+                          S{idx + 1}: {formatMeter(lenM)} m
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
           <div className="editor-controls-card">
             <div className="action-grid-2x2">
