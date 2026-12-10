@@ -1,23 +1,9 @@
-import type { ExportPreviewResponse, ParcelAttributes } from "../types/geospatial";
-import { pixelsToProjectedRing } from "./clientGeo";
+
 
 export function buildDxfFromProjected(
   pixelPoints: [number, number][],
   metersPerPixel: number,
-  projectedCrs: string = "EPSG:23836",
-  anchorX?: number | null,
-  anchorY?: number | null,
-  attributes?: ParcelAttributes
-): string {
-  const { ring, areaM2, centroid } = pixelsToProjectedRing(
-    pixelPoints,
-    metersPerPixel,
-    projectedCrs,
-    anchorX,
-    anchorY
-  );
-  // LWPOLYLINE with flag 1 (closed) expects vertices without duplicating the last point
-  const openRing = ring.length > 1 ? ring.slice(0, -1) : ring;
+
 
   const lines: string[] = [
     "0",
@@ -51,7 +37,7 @@ export function buildDxfFromProjected(
     "0",
     "LAYER",
     "2",
-    "PARCEL_INFO",
+
     "70",
     "0",
     "62",
@@ -78,44 +64,12 @@ export function buildDxfFromProjected(
     "1",
   ];
 
-  for (const [x, y] of openRing) {
-    lines.push("10", x.toFixed(4), "20", y.toFixed(4));
-  }
-
-  if (attributes) {
-    const attrLines: string[] = [];
-    for (const [k, v] of Object.entries(attributes)) {
-      const val = (v || "").trim();
-      if (val) attrLines.push(`${k}: ${val}`);
-    }
-    if (attrLines.length > 0) {
-      const charHeight = Math.max(0.6, Math.sqrt(Math.max(1, areaM2)) * 0.04);
-      lines.push(
-        "0",
-        "MTEXT",
-        "8",
-        "PARCEL_INFO",
-        "10",
-        centroid[0].toFixed(4),
-        "20",
-        centroid[1].toFixed(4),
-        "40",
-        charHeight.toFixed(3),
-        "1",
-        attrLines.join("\\P")
-      );
-    }
   }
 
   lines.push("0", "ENDSEC", "0", "EOF");
   return lines.join("\n");
 }
 
-export function buildDxfFromPixels(
-  pixelPoints: [number, number][],
-  metersPerPixel: number
-): string {
-  return buildDxfFromProjected(pixelPoints, metersPerPixel, "EPSG:23836");
 }
 
 export async function parseDxfFileInBrowser(
@@ -124,8 +78,34 @@ export async function parseDxfFileInBrowser(
   const text = await file.text();
   const tokens = text.split(/\r?\n/).map((l) => l.trim());
   const polygons: ExportPreviewResponse["polygons"] = [];
+  let parsedArea: number | null = null;
+  let parsedOfficialArea: number | null = null;
+  let parsedDiff: number | null = null;
+  let parsedScale: number | null = null;
 
   for (let i = 0; i < tokens.length - 1; i++) {
+    if (tokens[i] === "0" && tokens[i + 1] === "TEXT") {
+      let j = i + 2;
+      while (j < tokens.length - 1 && tokens[j] !== "0") {
+        if (tokens[j] === "1") {
+          const val = tokens[j + 1];
+          if (val.startsWith("luas_m2=")) {
+            const n = Number(val.slice("luas_m2=".length));
+            if (Number.isFinite(n)) parsedArea = n;
+          } else if (val.startsWith("luas_resmi_m2=")) {
+            const n = Number(val.slice("luas_resmi_m2=".length));
+            if (Number.isFinite(n)) parsedOfficialArea = n;
+          } else if (val.startsWith("selisih_m2=")) {
+            const n = Number(val.slice("selisih_m2=".length));
+            if (Number.isFinite(n)) parsedDiff = n;
+          } else if (val.startsWith("skala_m_per_px=")) {
+            const n = Number(val.slice("skala_m_per_px=".length));
+            if (Number.isFinite(n)) parsedScale = n;
+          }
+        }
+        j += 2;
+      }
+    }
     if (tokens[i] === "0" && tokens[i + 1] === "LWPOLYLINE") {
       const pts: [number, number][] = [];
       let j = i + 2;
@@ -145,11 +125,21 @@ export async function parseDxfFileInBrowser(
         pts.push(pts[0]);
         polygons.push({
           label: `CAD-${polygons.length + 1}`,
-          area_sqm: null,
+          area_sqm: parsedArea,
+          official_area_sqm: parsedOfficialArea,
+          diff_sqm: parsedDiff,
+          scale_m_per_px: parsedScale,
           points: pts,
         });
       }
     }
+  }
+
+  for (const poly of polygons) {
+    if (poly.area_sqm === null && parsedArea !== null) poly.area_sqm = parsedArea;
+    if (poly.official_area_sqm == null && parsedOfficialArea !== null) poly.official_area_sqm = parsedOfficialArea;
+    if (poly.diff_sqm == null && parsedDiff !== null) poly.diff_sqm = parsedDiff;
+    if (poly.scale_m_per_px == null && parsedScale !== null) poly.scale_m_per_px = parsedScale;
   }
 
   const allPts = polygons.flatMap((p) => p.points);

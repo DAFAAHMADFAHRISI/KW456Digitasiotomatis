@@ -1,4 +1,5 @@
 import type {
+  ExportCalibrationAttributes,
   ExportFormat,
   ExportPreviewResponse,
   ExportResponse,
@@ -6,33 +7,13 @@ import type {
   ParcelAttributes,
   UploadDigitizeResponse,
 } from "../types/geospatial";
-import { buildDxfFromProjected, parseDxfFileInBrowser } from "../utils/clientCad";
-import { buildBrowserGeoJson, buildBrowserShapefileZip } from "../utils/clientGeo";
 import { detectImageInBrowser } from "../utils/clientVision";
 
 export const API_BASE_URL: string = "";
-
-function isLocalBackend(): boolean {
-  if (typeof window === "undefined") return false;
-  const host = window.location.hostname;
-  return host === "localhost" || host === "127.0.0.1";
-}
-
-function isJsonResponse(res: Response): boolean {
-  const ct = res.headers.get("content-type") || "";
-  return ct.includes("application/json");
 }
 
 export const apiClient = {
   getHealth: async (): Promise<HealthResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const res = await fetch(`${API_BASE_URL}/health`);
-        if (res.ok && isJsonResponse(res)) return res.json();
-      } catch {
-        // Static hosting fallback
-      }
-    }
     return { status: "ok", mode: "browser" };
   },
 
@@ -40,34 +21,6 @@ export const apiClient = {
     file: File,
     metersPerPixel: number
   ): Promise<UploadDigitizeResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const formData = new FormData();
-        formData.append("file", file);
-        formData.append("meters_per_pixel", String(metersPerPixel));
-        const res = await fetch(`${API_BASE_URL}/api/digitize/upload`, {
-          method: "POST",
-          body: formData,
-        });
-        if (res.ok && isJsonResponse(res)) {
-          return res.json();
-        }
-        if (res.status !== 404 && res.status !== 405 && isJsonResponse(res)) {
-          const err = await res.json().catch(() => ({ detail: "Gagal memproses gambar." }));
-          throw new Error(err.detail || "Gagal memproses gambar.");
-        }
-      } catch (err) {
-        if (
-          err instanceof Error &&
-          err.message !== "Failed to fetch" &&
-          !err.message.includes("NetworkError")
-        ) {
-          throw err;
-        }
-      }
-    }
-
-    // Browser-side processing for Netlify / static hosting
     const browserRes = await detectImageInBrowser(file, metersPerPixel);
     let objs = browserRes.detected_objects.slice(0, 5);
     if (objs.length === 0) {
@@ -109,47 +62,9 @@ export const apiClient = {
     anchor_x?: number | null;
     anchor_y?: number | null;
     attributes?: ParcelAttributes;
+    calibration_attributes?: ExportCalibrationAttributes;
+    parcel_label?: string;
   }): Promise<ExportResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/export`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            pixel_points: payload.pixel_points,
-            meters_per_pixel: payload.meters_per_pixel,
-            projected_crs: payload.projected_crs,
-            custom_filename: payload.custom_filename,
-            export_format: payload.export_format,
-            anchor_x: payload.anchor_x ?? null,
-            anchor_y: payload.anchor_y ?? null,
-            nama_pemilik: payload.attributes?.nama_pemilik || "",
-            no_hak: payload.attributes?.no_hak || "",
-            nib: payload.attributes?.nib || "",
-            desa: payload.attributes?.desa || "",
-            kecamatan: payload.attributes?.kecamatan || "",
-            keterangan: payload.attributes?.keterangan || "",
-          }),
-        });
-        if (res.ok && isJsonResponse(res)) {
-          return res.json();
-        }
-        if (res.status !== 404 && res.status !== 405 && isJsonResponse(res)) {
-          const err = await res.json().catch(() => ({ detail: "Gagal mengekspor data." }));
-          throw new Error(err.detail || "Gagal mengekspor data.");
-        }
-      } catch (err) {
-        if (
-          err instanceof Error &&
-          err.message !== "Failed to fetch" &&
-          !err.message.includes("NetworkError")
-        ) {
-          throw err;
-        }
-      }
-    }
-
-    // Browser-side export (proj4 + Turf + JSZip Shapefile + DXF MTEXT) for Netlify
     const cleanName =
       (payload.custom_filename || "hasil_digitasi_bidang")
         .trim()
@@ -157,12 +72,6 @@ export const apiClient = {
         .replace(/[^A-Za-z0-9._-]+/g, "_") || "hasil_digitasi_bidang";
 
     if (payload.export_format === "dxf") {
-      const dxfText = buildDxfFromProjected(
-        payload.pixel_points,
-        payload.meters_per_pixel,
-        payload.projected_crs,
-        payload.anchor_x,
-        payload.anchor_y,
         payload.attributes
       );
       const blob = new Blob([dxfText], { type: "application/dxf" });
@@ -173,22 +82,6 @@ export const apiClient = {
         download_url: URL.createObjectURL(blob),
       };
     }
-
-    if (payload.export_format === "shapefile") {
-      const zipBlob = await buildBrowserShapefileZip(
-        payload.pixel_points,
-        payload.meters_per_pixel,
-        payload.projected_crs,
-        cleanName,
-        payload.anchor_x,
-        payload.anchor_y,
-        payload.attributes
-      );
-      return {
-        requested_format: "shapefile",
-        actual_format: "shapefile",
-        filename: `${cleanName}_shp.zip`,
-        download_url: URL.createObjectURL(zipBlob),
       };
     }
 
@@ -199,7 +92,9 @@ export const apiClient = {
       cleanName,
       payload.anchor_x,
       payload.anchor_y,
-      payload.attributes
+      payload.attributes,
+      payload.calibration_attributes,
+      payload.parcel_label
     );
     const blob = new Blob([geojsonText], { type: "application/geo+json" });
     return {
@@ -210,26 +105,10 @@ export const apiClient = {
       note:
         payload.export_format === "geojson"
           ? null
-          : "Mode static Netlify: GeoPackage diekspor sebagai GeoJSON (gunakan Shapefile .zip, GeoJSON, atau DXF).",
     };
   },
 
   previewUploadedCad: async (file: File): Promise<ExportPreviewResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const formData = new FormData();
-        formData.append("file", file);
-        const res = await fetch(`${API_BASE_URL}/api/exports/preview-upload`, {
-          method: "POST",
-          body: formData,
-        });
-        if (res.ok && isJsonResponse(res)) {
-          return res.json();
-        }
-      } catch {
-        // Static hosting fallback
-      }
-    }
     return parseDxfFileInBrowser(file);
   },
 };

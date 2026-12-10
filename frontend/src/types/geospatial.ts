@@ -3,7 +3,42 @@ export type WorkflowStep =
   | "kalibrasi"
   | "export";
 
-export type ExportFormat = "geojson" | "shapefile" | "geopackage" | "dxf";
+export type ExportFormat = "geojson" | "shapefile" | "geopackage" | "dxf" | "csv";
+
+export interface PolygonCalibration {
+  officialAreaInput: string;
+  officialAreaM2: number | null;
+  metersPerPixel: number | null;
+  isLocked: boolean;
+}
+
+export type AreaDiffStatus = "good" | "warn" | "bad";
+
+export interface AreaDiffResult {
+  diffM2: number;
+  diffPercent: number;
+  status: AreaDiffStatus;
+}
+
+export interface ParcelMetricSummary {
+  pixelArea: number;
+  areaM2: number | null;
+  officialAreaM2: number | null;
+  diffM2: number | null;
+  diffPercent: number | null;
+  diffStatus: AreaDiffStatus | null;
+  metersPerPixel: number | null;
+  isCalibrated: boolean;
+  isLocked: boolean;
+  sideLengthsM: number[];
+}
+
+export interface ExportCalibrationAttributes {
+  luas_m2: number | null;
+  luas_resmi_m2: number | null;
+  selisih_m2: number | null;
+  skala_m_per_px: number | null;
+}
 
 export interface HealthResponse {
   status: string;
@@ -64,6 +99,9 @@ export interface ExportResponse {
 export interface ExportPreviewPolygon {
   label: string;
   area_sqm: number | null;
+  official_area_sqm?: number | null;
+  diff_sqm?: number | null;
+  scale_m_per_px?: number | null;
   points: [number, number][];
 }
 
@@ -89,4 +127,16 @@ export interface GeoJSONFeatureCollection {
     geometry: GeoJSONGeometry;
     properties: Record<string, unknown>;
   }[];
+}
+
+export type PolygonSource = "auto" | "click" | "manual";
+
+export interface DigitizedParcel {
+  id: string;                         // "K1", "K2", ...
+  label: string;
+  points: [number, number][];         // koordinat piksel
+  pixelArea: number;
+  source: PolygonSource;              // dari upload, klik dalam bidang, atau manual
+  calibration: PolygonCalibration;    // per bidang
+  attributes: ParcelAttributes;       // per bidang (pemilik, no hak, NIB, dll.)
 }

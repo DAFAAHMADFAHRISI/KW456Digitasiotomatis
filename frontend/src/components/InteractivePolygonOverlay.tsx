@@ -9,8 +9,6 @@ import {
 import type { DetectedObjectItem } from "../types/geospatial";
 import { detectParcelFromClick } from "../utils/clientVision";
 
-type EditMode = "move" | "add" | "delete" | "pick" | "draw" | "view";
-
 interface InteractivePolygonOverlayProps {
   imageUrl: string;
   overlayImageUrl?: string;
@@ -21,21 +19,18 @@ interface InteractivePolygonOverlayProps {
   onSelectActiveId: (id: number) => void;
   points: [number, number][];
   initialPoints: [number, number][];
+  officialAreaInput: string;
+  officialAreaM2: number | null;
+  metersPerPixel: number | null;
+  isScaleLocked: boolean;
+  onChangeOfficialAreaInput: (nextInput: string) => void;
+  onLockScaleFromOfficialArea: () => void;
   onChangePoints: (nextPoints: [number, number][]) => void;
   onAddPolygon: (pts: [number, number][]) => void;
   onDeletePolygon: () => void;
+  onAddPolygon?: (nextPoints: [number, number][]) => void;
   onNextStep: () => void;
-}
-
-export function computePixelArea(pts: [number, number][]): number {
-  if (pts.length < 3) return 0;
-  let sum = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const [x1, y1] = pts[i];
-    const [x2, y2] = pts[(i + 1) % pts.length];
-    sum += x1 * y2 - x2 * y1;
-  }
-  return Math.abs(sum) / 2;
+  
 }
 
 function segmentsIntersect(
@@ -113,9 +108,16 @@ export function InteractivePolygonOverlay({
   onSelectActiveId,
   points,
   initialPoints,
+  officialAreaInput,
+  officialAreaM2,
+  metersPerPixel,
+  isScaleLocked,
+  onChangeOfficialAreaInput,
+  onLockScaleFromOfficialArea,
   onChangePoints,
   onAddPolygon,
   onDeletePolygon,
+  onAddPolygon,
   onNextStep,
 }: InteractivePolygonOverlayProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -132,9 +134,6 @@ export function InteractivePolygonOverlay({
   const [showDetectedOverlay, setShowDetectedOverlay] = useState(false);
   const [showCandidates, setShowCandidates] = useState(true);
   const [showFinalPolygon, setShowFinalPolygon] = useState(true);
-  const [picking, setPicking] = useState(false);
-  const [pickError, setPickError] = useState<string | null>(null);
-
   useEffect(() => {
     setBrightness(100);
     setContrast(100);
@@ -145,26 +144,6 @@ export function InteractivePolygonOverlay({
     setDraggingIdx(null);
     setDragSnapshot(null);
     setSavedMsg(null);
-  }, [activeId, imageUrl]);
-
-  const activePoints = editMode === "draw" ? draftPoints : points;
-  const pixelArea = Math.round(computePixelArea(activePoints));
-  const valid = isPolygonValid(activePoints);
-
-  const strokeWidth = Math.max(2, Math.round((imageWidth * 0.0028) / zoom));
-  const vertexRadius = Math.max(5, Math.round((imageWidth * 0.0065) / zoom));
-  const midRadius = Math.max(4, Math.round((imageWidth * 0.0045) / zoom));
-  const fontSize = Math.max(10, Math.round((imageWidth * 0.013) / zoom));
-
-  const POLYGON_PALETTES = [
-    { stroke: "#003C77", fill: "rgba(0, 60, 119, 0.14)", vertexFill: "#003C77", vertexRing: "#FFC217" },
-    { stroke: "#047857", fill: "rgba(4, 120, 87, 0.16)", vertexFill: "#047857", vertexRing: "#ffffff" },
-    { stroke: "#7c3aed", fill: "rgba(124, 58, 237, 0.16)", vertexFill: "#7c3aed", vertexRing: "#ffffff" },
-    { stroke: "#c2410c", fill: "rgba(194, 65, 12, 0.16)", vertexFill: "#c2410c", vertexRing: "#ffffff" },
-  ];
-  const activeIdx = Math.max(0, candidates.findIndex((c) => c.id === activeId));
-  const activePalette = POLYGON_PALETTES[activeIdx % POLYGON_PALETTES.length];
-
   function handleImageLoad(e: SyntheticEvent<HTMLImageElement>) {
     try {
       const img = e.currentTarget;
@@ -232,43 +211,9 @@ export function InteractivePolygonOverlay({
     });
     return bestIdx;
   }
-
-  function commitWithHistory(nextPts: [number, number][]) {
-    setHistory((prev) => [...prev.slice(-29), points]);
-    setSavedMsg(null);
-    onChangePoints(nextPts);
-  }
-
-  async function handleSvgClick(e: MouseEvent<SVGSVGElement>) {
-    if (editMode === "pick") {
-      const coords = clientToImageCoords(e.clientX, e.clientY);
-      if (!coords || picking) return;
-      setPicking(true);
-      setPickError(null);
-      try {
-        const pickedPts = await detectParcelFromClick(imageUrl, coords[0], coords[1]);
-        onAddPolygon(pickedPts);
-        setSavedMsg("Bidang terdeteksi");
-        setEditMode("move");
-      } catch (err) {
-        setPickError(err instanceof Error ? err.message : "Gagal mendeteksi bidang di titik ini.");
-      } finally {
-        setPicking(false);
       }
       return;
     }
-    if (editMode !== "draw") return;
-    const coords = clientToImageCoords(e.clientX, e.clientY);
-    if (!coords) return;
-    const next = [...draftPoints, coords];
-    setDraftPoints(next);
-    if (next.length >= 3) {
-      onChangePoints(next);
-    }
-  }
-
-  function handlePointerDown(e: PointerEvent<SVGSVGElement>) {
-    if (editMode === "view" || editMode === "draw" || editMode === "pick") return;
 
     if (editMode === "move") {
       const idx = findNearestVertex(e.clientX, e.clientY);
@@ -287,10 +232,6 @@ export function InteractivePolygonOverlay({
       }
       return;
     }
-
-    if (editMode === "add") {
-      const pt = clientToImageCoords(e.clientX, e.clientY);
-      if (!pt) return;
       if (points.length < 3) {
         commitWithHistory([...points, pt]);
         return;
@@ -316,8 +257,7 @@ export function InteractivePolygonOverlay({
 
   function handlePointerMove(e: PointerEvent<SVGSVGElement>) {
     if (editMode !== "move" || draggingIdx === null) return;
-    const pt = clientToImageCoords(e.clientX, e.clientY);
-    if (!pt) return;
+
     onChangePoints(points.map((p, idx) => (idx === draggingIdx ? pt : p)));
   }
 
@@ -390,9 +330,15 @@ export function InteractivePolygonOverlay({
         </div>
       </div>
 
-      <div className="warning-banner">
-        Koordinat dan luas dalam <strong>piksel</strong> gambar. Ini bukan koordinat geografis dan luasnya bukan meter persegi.
-      </div>
+      {isCalibrated ? (
+        <div className="info-banner-calibrated">
+          Skala dihitung dari luas resmi. Satuan dalam meter persegi (<strong>m²</strong>).
+        </div>
+      ) : (
+        <div className="warning-banner">
+          Koordinat dan luas dalam <strong>piksel</strong> gambar. Ini bukan koordinat geografis dan luasnya bukan meter persegi.
+        </div>
+      )}
 
       <div className="legend-row">
         <button
@@ -419,25 +365,21 @@ export function InteractivePolygonOverlay({
         >
           <span className="legend-swatch swatch-amber" /> Polygon final
         </button>
+
       </div>
 
       {/* Toolbar Kecerahan, Kontras, Zoom, Klik Titik Manual & Simpan */}
       <div className="interactive-overlay-wrap" style={{ marginBottom: 14 }}>
         <div className="overlay-toolbar">
           <span className="muted-sm">
-            {editMode === "pick"
-              ? picking
-                ? "Mendeteksi kotak bidang..."
-                : "Klik di dalam kotak/bidang mana saja (mis. 05709) untuk mendeteksi poligonnya otomatis"
-              : editMode === "draw"
-                ? `Klik titik sudut bidang (${draftPoints.length} titik), lalu klik Selesai Gambar`
+
                 : "Geser titik biru untuk edit · Klik (+) tambah sudut · Klik kanan hapus sudut"}
           </span>
           <div className="overlay-actions">
             {savedMsg && <span className="saved-pill">{savedMsg}</span>}
             <button
               type="button"
-              className={editMode === "pick" ? "primary-btn" : "secondary-btn"}
+
               onClick={() => {
                 setPickError(null);
                 setEditMode((m) => (m === "pick" ? "move" : "pick"));
@@ -586,7 +528,6 @@ export function InteractivePolygonOverlay({
                 />
                 <svg
                   ref={svgRef}
-                  className={`stage-svg mode-${editMode}`}
                   viewBox={`0 0 ${imageWidth} ${imageHeight}`}
                   preserveAspectRatio="none"
                   onClick={handleSvgClick}
@@ -595,63 +536,7 @@ export function InteractivePolygonOverlay({
                   onPointerUp={handlePointerUp}
                   onPointerLeave={handlePointerUp}
                 >
-                  {/* Other digitized polygons (K2, K3, ...) with distinct colors & vertex labels */}
-                  {showCandidates &&
-                    candidates.map((c, idx) => {
-                      if (c.id === activeId) return null;
-                      const pal = POLYGON_PALETTES[idx % POLYGON_PALETTES.length];
-                      return (
-                        <g
-                          key={c.id}
-                          style={{ cursor: "pointer" }}
-                          onClick={(e) => {
-                            if (editMode === "pick" || editMode === "draw") return;
-                            e.stopPropagation();
-                            onSelectActiveId(c.id);
-                          }}
-                        >
-                          <polygon
-                            points={c.pixel_points.map(([x, y]) => `${x},${y}`).join(" ")}
-                            fill={pal.fill}
-                            stroke={pal.stroke}
-                            strokeWidth={Math.max(1.8, strokeWidth * 0.85)}
-                            strokeLinejoin="round"
-                          />
-                          {c.pixel_points.map(([x, y], vIdx) => (
-                            <g key={`${c.id}-v-${vIdx}`}>
-                              <circle
-                                cx={x}
-                                cy={y}
-                                r={Math.max(4, vertexRadius * 0.8)}
-                                fill={pal.vertexFill}
-                                stroke={pal.vertexRing}
-                                strokeWidth={Math.max(1.5, strokeWidth * 0.5)}
-                              />
-                              <text
-                                x={x + vertexRadius + 2}
-                                y={y - vertexRadius - 1}
-                                fontSize={Math.max(9, fontSize * 0.85)}
-                                fontWeight="700"
-                                fill={pal.stroke}
-                                stroke="#ffffff"
-                                strokeWidth={Math.max(2, fontSize * 0.2)}
-                                paintOrder="stroke"
-                                style={{ pointerEvents: "none", userSelect: "none" }}
-                              >
-                                {`K${idx + 1}-${vIdx + 1}`}
-                              </text>
-                            </g>
-                          ))}
-                        </g>
-                      );
-                    })}
 
-                  {/* Active polygon in its palette color */}
-                  {showFinalPolygon && activePoints.length >= 3 && (
-                    <polygon
-                      points={polygonPointsAttr}
-                      fill={activePalette.fill}
-                      stroke={activePalette.stroke}
                       strokeWidth={strokeWidth}
                       strokeLinejoin="round"
                     />
@@ -661,7 +546,6 @@ export function InteractivePolygonOverlay({
                     <polyline
                       points={polygonPointsAttr}
                       fill="none"
-                      stroke={activePalette.stroke}
                       strokeWidth={strokeWidth}
                     />
                   )}
@@ -680,8 +564,6 @@ export function InteractivePolygonOverlay({
                           cy={my}
                           r={midRadius}
                           fill="#ffffff"
-                          stroke={activePalette.stroke}
-                          strokeWidth={Math.max(2, strokeWidth * 0.6)}
                           className="mid-handle"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -690,8 +572,6 @@ export function InteractivePolygonOverlay({
                         />
                       );
                     })}
-
-                  {/* Active polygon vertices + vertex index labels */}
                   {showFinalPolygon &&
                     activePoints.map(([x, y], idx) => (
                       <g key={`v-${idx}`}>
@@ -699,9 +579,7 @@ export function InteractivePolygonOverlay({
                           cx={x}
                           cy={y}
                           r={vertexRadius}
-                          fill={activePalette.vertexFill}
-                          stroke={activePalette.vertexRing}
-                          strokeWidth={Math.max(2, strokeWidth * 0.7)}
+
                           className="vertex-handle"
                           onContextMenu={(e) => {
                             e.preventDefault();
@@ -713,13 +591,12 @@ export function InteractivePolygonOverlay({
                           y={y - vertexRadius - 2}
                           fontSize={fontSize}
                           fontWeight="700"
-                          fill={activePalette.stroke}
                           stroke="#ffffff"
                           strokeWidth={Math.max(2, fontSize * 0.22)}
                           paintOrder="stroke"
                           style={{ pointerEvents: "none", userSelect: "none" }}
                         >
-                          {candidates.length > 1 ? `K${activeIdx + 1}-${idx + 1}` : `${idx + 1}`}
+
                         </text>
                       </g>
                     ))}
@@ -744,6 +621,42 @@ export function InteractivePolygonOverlay({
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div className="control-group">
+              <label className="control-label" htmlFor="official-area-input">
+                Luas resmi pada surat ukur (m²)
+              </label>
+              <input
+                id="official-area-input"
+                type="text"
+                inputMode="decimal"
+                className={`form-input ${inputHasError ? "input-error" : ""}`}
+                placeholder="Contoh: 120"
+                value={officialAreaInput}
+                onChange={(e) => onChangeOfficialAreaInput(e.target.value)}
+              />
+              {inputHasError && (
+                <div className="field-error-text">
+                  Harus berupa angka lebih dari 0.
+                </div>
+              )}
+              <button
+                type="button"
+                className="primary-btn full-width"
+                style={{ marginTop: 8 }}
+                disabled={parsedInputArea === null || pixelArea <= 0}
+                onClick={onLockScaleFromOfficialArea}
+              >
+                {isScaleLocked
+                  ? "Perbarui & Kunci Skala dari Luas Resmi"
+                  : "Terapkan Skala dari Luas Resmi"}
+              </button>
+              {isScaleLocked && metersPerPixel !== null && (
+                <div className="scale-lock-pill">
+                  Skala terkunci ({formatScaleMPerPx(metersPerPixel, 4)} m/px)
+                </div>
+              )}
             </div>
 
             <div className="control-group">
@@ -798,10 +711,56 @@ export function InteractivePolygonOverlay({
                 <div className="metric-value">{activePoints.length}</div>
               </div>
               <div className="metric-box">
-                <div className="metric-label">Luas (px²)</div>
-                <div className="metric-value">{pixelArea.toLocaleString("en-US")}</div>
+                <div className="metric-label">
+                  {isCalibrated ? "Luas (m²)" : "Luas (px²)"}
+                </div>
+                <div className={`metric-value ${isCalibrated ? "metric-value-m2" : ""}`}>
+                  {isCalibrated && areaM2 !== null
+                    ? `${formatAreaM2(areaM2)} m²`
+                    : formatPixelArea(pixelArea)}
+                </div>
               </div>
             </div>
+
+            {!isCalibrated ? (
+              <div className="uncalibrated-note">
+                Belum dikalibrasi, masukkan luas resmi
+              </div>
+            ) : (
+              officialAreaM2 !== null &&
+              diffInfo !== null &&
+              metersPerPixel !== null && (
+                <div className="calibration-summary-box">
+                  <div className="cal-summary-row">
+                    <span>Luas resmi:</span>
+                    <strong>{formatAreaM2(officialAreaM2)} m²</strong>
+                  </div>
+                  <div className={`cal-summary-row cal-diff-${diffInfo.status}`}>
+                    <span>Selisih:</span>
+                    <strong>
+                      {formatSignedDiffM2(diffInfo.diffM2)} m² (
+                      {formatPercentId(diffInfo.diffPercent)}%)
+                    </strong>
+                  </div>
+                  <div className="cal-summary-row">
+                    <span>Skala:</span>
+                    <span>{formatScaleMPerPx(metersPerPixel, 4)} m/px</span>
+                  </div>
+                  {showSideLengths && sideLengthsM.length > 0 && (
+                    <div className="cal-sides-list">
+                      <span>Panjang sisi:</span>
+                      <div className="cal-sides-chips">
+                        {sideLengthsM.map((lenM, idx) => (
+                          <span key={idx} className="cal-side-chip">
+                            S{idx + 1}: {formatMeter(lenM)} m
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            )}
           </div>
 
           <div className="editor-controls-card">
