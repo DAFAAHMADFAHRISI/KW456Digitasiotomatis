@@ -1,20 +1,24 @@
 """Unified database-free FastAPI application for Land Digitizer."""
 
 import json
+import logging
 import re
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional, Tuple
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, FiniteFloat
+from pyproj.exceptions import CRSError
 
 from services.cad_export_service import (
+    ParcelForExport,
     compute_metric_stats,
+    export_parcel_batch,
     export_parcel_data,
     export_polygon_to_cad,
     geojson_from_pixels,
@@ -63,6 +67,34 @@ class ExportPayload(BaseModel):
     desa: Optional[str] = None
     kecamatan: Optional[str] = None
     keterangan: Optional[str] = None
+
+
+class BatchAttributes(BaseModel):
+    nama_pemilik: str = ""
+    no_hak: str = ""
+    nib: str = ""
+    desa: str = ""
+    kecamatan: str = ""
+    keterangan: str = ""
+
+
+class BatchParcelPayload(BaseModel):
+    parcel_id: int = Field(ge=0)
+    k_id: str = Field(pattern=r"^K[0-9]+$", max_length=20)
+    pixel_points: List[Tuple[FiniteFloat, FiniteFloat]] = Field(min_length=3)
+    attributes: BatchAttributes = Field(default_factory=BatchAttributes)
+    official_area_m2: Optional[FiniteFloat] = Field(default=None, ge=0.01)
+
+
+class BatchExportPayload(BaseModel):
+    parcels: List[BatchParcelPayload] = Field(min_length=1)
+    reference_pixel: Tuple[FiniteFloat, FiniteFloat]
+    meters_per_pixel: FiniteFloat = Field(gt=0)
+    projected_crs: str = Field(pattern=r"^EPSG:[0-9]+$")
+    custom_filename: str = ""
+    export_format: Literal["geojson", "shapefile", "geopackage", "dxf"]
+    anchor_x: Optional[FiniteFloat] = None
+    anchor_y: Optional[FiniteFloat] = None
 
 
 @app.get("/health")
@@ -181,6 +213,45 @@ def export_cad(payload: ExportPayload) -> dict:
         extra_output_dir=OUTPUT_DIR,
     )
 
+    return {
+        "requested_format": payload.export_format,
+        "actual_format": result.actual_format,
+        "filename": result.filename,
+        "download_url": f"/api/exports/download/{result.filename}",
+        "output_path": f"output/{result.filename}",
+        "note": result.note,
+    }
+
+
+@app.post("/api/export/batch")
+def export_batch(payload: BatchExportPayload) -> dict:
+    if (payload.anchor_x is None) != (payload.anchor_y is None):
+        raise HTTPException(status_code=422, detail="Isi kedua koordinat acuan X dan Y.")
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", payload.custom_filename.strip()).strip("._-")[:100]
+    stem = stem or f"hasil_digitasi_{uuid.uuid4().hex[:10]}"
+    try:
+        result = export_parcel_batch(
+            parcels=[
+                ParcelForExport(p.parcel_id, p.k_id, p.pixel_points, p.attributes.model_dump(), p.official_area_m2)
+                for p in payload.parcels
+            ],
+            export_format=payload.export_format,
+            output_dir=EXPORTS_DIR,
+            filename_stem=stem,
+            meters_per_pixel=payload.meters_per_pixel,
+            target_projected_crs=payload.projected_crs,
+            reference_pixel=payload.reference_pixel,
+            anchor_x=payload.anchor_x,
+            anchor_y=payload.anchor_y,
+            extra_output_dir=OUTPUT_DIR,
+        )
+    except CRSError as exc:
+        raise HTTPException(status_code=422, detail="Kode CRS proyeksi tidak dikenal.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Gagal membuat ekspor batch %s", payload.export_format)
+        raise HTTPException(status_code=500, detail=f"Gagal membuat file {payload.export_format}. Periksa format atau ruang penyimpanan server.") from exc
     return {
         "requested_format": payload.export_format,
         "actual_format": result.actual_format,

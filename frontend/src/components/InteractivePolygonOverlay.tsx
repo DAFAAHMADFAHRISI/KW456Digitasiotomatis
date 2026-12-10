@@ -1,14 +1,22 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  type MouseEvent,
-  type PointerEvent,
-  type SyntheticEvent,
-} from "react";
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type SyntheticEvent } from "react";
+import { useDigitizingViewport } from "../hooks/useDigitizingViewport";
 import type { DetectedObjectItem } from "../types/geospatial";
-import { detectParcelFromClick } from "../utils/clientVision";
+import {
+  canAppendVertex, closestEdge, computePixelArea, DIGITIZING as UI,
+  isPolygonValid, nearestVertex, polygonLabelPoint, samePoint, type ImagePoint,
+} from "../utils/digitizingGeometry";
 
+
+type EditMode = "move" | "add" | "delete" | "pick" | "draw" | "view";
+type AddResult = "added" | "duplicate";
+type History = { undo: ImagePoint[][]; redo: ImagePoint[][] };
+type PointerSample = { client: ImagePoint; noSnap: boolean };
+type Gesture = { id: number; start: ImagePoint; moved: boolean } & (
+  | { kind: "vertex"; index: number; offset: ImagePoint; snap?: { target: ImagePoint; valid: boolean } }
+  | { kind: "pan"; offset: ImagePoint; selectId?: number }
+  | { kind: "click"; mode: EditMode; midpoint?: number }
+);
+        
 interface InteractivePolygonOverlayProps {
   imageUrl: string;
   overlayImageUrl?: string;
@@ -17,709 +25,601 @@ interface InteractivePolygonOverlayProps {
   candidates: DetectedObjectItem[];
   activeId: number | null;
   onSelectActiveId: (id: number) => void;
-  points: [number, number][];
-  initialPoints: [number, number][];
-  officialAreaInput: string;
-  officialAreaM2: number | null;
-  metersPerPixel: number | null;
-  isScaleLocked: boolean;
-  onChangeOfficialAreaInput: (nextInput: string) => void;
-  onLockScaleFromOfficialArea: () => void;
-  onChangePoints: (nextPoints: [number, number][]) => void;
-  onAddPolygon: (pts: [number, number][]) => void;
+
+  points: ImagePoint[];
+  initialPoints: ImagePoint[];
+  onChangePoints: (nextPoints: ImagePoint[]) => void;
+  onAddPolygon: (pts: ImagePoint[]) => AddResult;
   onDeletePolygon: () => void;
   onAddPolygon?: (nextPoints: [number, number][]) => void;
   onNextStep: () => void;
-  
+  onExport: () => void;
 }
 
-function segmentsIntersect(
-  a: [number, number],
-  b: [number, number],
-  c: [number, number],
-  d: [number, number]
-): boolean {
-  const ccw = (p1: [number, number], p2: [number, number], p3: [number, number]) =>
-    (p3[1] - p1[1]) * (p2[0] - p1[0]) > (p2[1] - p1[1]) * (p3[0] - p1[0]);
-  return ccw(a, c, d) !== ccw(b, c, d) && ccw(a, b, c) !== ccw(a, b, d);
+const PALETTES = [
+  { stroke: "#003c77", fill: "rgba(0, 60, 119, 0.14)" },
+  { stroke: "#047857", fill: "rgba(4, 120, 87, 0.14)" },
+  { stroke: "#7c3aed", fill: "rgba(124, 58, 237, 0.14)" },
+  { stroke: "#c2410c", fill: "rgba(194, 65, 12, 0.14)" },
+];
+const EMPTY_HISTORY: History = { undo: [], redo: [] };
+const pointList = (points: ImagePoint[]) => points.map(([x, y]) => `${x},${y}`).join(" ");
+
+function Vertex({ point: [x, y], unit, color, label, hovered, selected }: {
+  point: ImagePoint; unit: number; color: string; label: string; hovered?: boolean; selected?: boolean;
+}) {
+  return (
+    <g pointerEvents="none" className="editor-vertex">
+      <circle cx={x} cy={y} r={UI.vertexPx * unit} fill={selected ? "#ffb800" : hovered ? "#dbeafe" : color}
+        stroke={selected || hovered ? color : "#fff"} strokeWidth={selected || hovered ? 1.5 : 1}
+        vectorEffect="non-scaling-stroke" />
+      <text x={x + 6 * unit} y={y - 6 * unit} fontSize={10 * unit}
+        fill={color} stroke="#fff" strokeWidth={2} vectorEffect="non-scaling-stroke" paintOrder="stroke">
+        {label}
+      </text>
+    </g>
+  );
 }
 
-function isPolygonValid(pts: [number, number][]): boolean {
-  if (pts.length < 3) return false;
-  if (computePixelArea(pts) < 1) return false;
-  const n = pts.length;
-  for (let i = 0; i < n; i++) {
-    const a1 = pts[i];
-    const a2 = pts[(i + 1) % n];
-    for (let j = i + 2; j < n; j++) {
-      if (i === 0 && j === n - 1) continue;
-      const b1 = pts[j];
-      const b2 = pts[(j + 1) % n];
-      if (segmentsIntersect(a1, a2, b1, b2)) return false;
-    }
-  }
-  return true;
+function ParcelLabel({ point, unit, color, index }: {
+  point: ImagePoint | null; unit: number; color: string; index: number;
+}) {
+  if (!point) return null;
+  return (
+    <text x={point[0]} y={point[1]} fontSize={14 * unit} textAnchor="middle" dominantBaseline="central"
+      className="editor-parcel-label" fill={color} stroke="#fff" strokeWidth={3} strokeLinejoin="round"
+      vectorEffect="non-scaling-stroke" paintOrder="stroke" pointerEvents="none">
+      K{index}
+    </text>
+  );
 }
 
-function distancePointToSegment(
-  p: [number, number],
-  a: [number, number],
-  b: [number, number]
-): { dist: number; proj: [number, number] } {
-  const dx = b[0] - a[0];
-  const dy = b[1] - a[1];
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq === 0) {
-    return { dist: Math.hypot(p[0] - a[0], p[1] - a[1]), proj: a };
-  }
-  const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / lenSq));
-  const proj: [number, number] = [Math.round(a[0] + t * dx), Math.round(a[1] + t * dy)];
-  return { dist: Math.hypot(p[0] - proj[0], p[1] - proj[1]), proj };
-}
-
-function autoFixPolygon(pts: [number, number][]): [number, number][] {
-  if (pts.length <= 3) return pts;
-  const deduped: [number, number][] = [];
-  for (const pt of pts) {
-    const prev = deduped[deduped.length - 1];
-    if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) >= 3) {
-      deduped.push(pt);
-    }
-  }
-  if (
-    deduped.length > 3 &&
-    Math.hypot(
-      deduped[0][0] - deduped[deduped.length - 1][0],
-      deduped[0][1] - deduped[deduped.length - 1][1]
-    ) < 3
-  ) {
-    deduped.pop();
-  }
-  return deduped.length >= 3 ? deduped : pts;
-}
+const OtherParcels = memo(function OtherParcels({ candidates, activeId, unit }: {
+  candidates: DetectedObjectItem[]; activeId: number | null; unit: number;
+}) {
+  const labelPoints = useMemo(() => candidates.map((c) => polygonLabelPoint(c.pixel_points)), [candidates]);
+  return candidates.map((candidate, i) => {
+    if (candidate.id === activeId) return null;
+    const palette = PALETTES[(candidate.index - 1) % PALETTES.length];
+    return (
+      <g key={candidate.id}>
+        <polygon data-parcel={candidate.id} className="editor-parcel" points={pointList(candidate.pixel_points)}
+          fill={palette.fill} stroke={palette.stroke} strokeWidth={UI.strokePx} strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke" />
+        {candidate.pixel_points.map((point, idx) => (
+          <Vertex key={idx} point={point} unit={unit} color={palette.stroke} label={`K${candidate.index}-${idx + 1}`} />
+        ))}
+        <ParcelLabel point={labelPoints[i]} unit={unit} color={palette.stroke} index={candidate.index} />
+      </g>
+    );
+  });
+});
 
 export function InteractivePolygonOverlay({
-  imageUrl,
-  overlayImageUrl,
-  imageWidth,
-  imageHeight,
-  candidates,
-  activeId,
-  onSelectActiveId,
-  points,
-  initialPoints,
-  officialAreaInput,
-  officialAreaM2,
-  metersPerPixel,
-  isScaleLocked,
-  onChangeOfficialAreaInput,
-  onLockScaleFromOfficialArea,
-  onChangePoints,
-  onAddPolygon,
-  onDeletePolygon,
-  onAddPolygon,
-  onNextStep,
+  imageUrl, overlayImageUrl, imageWidth, imageHeight, candidates, activeId, onSelectActiveId,
+  points, initialPoints, onChangePoints, onAddPolygon, onDeletePolygon, onNextStep, onExport,
 }: InteractivePolygonOverlayProps) {
-  const svgRef = useRef<SVGSVGElement | null>(null);
+  const camera = useDigitizingViewport(imageWidth, imageHeight);
+  const { viewportRef, zoomAt } = camera;
   const [editMode, setEditMode] = useState<EditMode>("move");
-  const [tolerancePx, setTolerancePx] = useState<number>(18);
-  const [history, setHistory] = useState<[number, number][][]>([]);
-  const [draftPoints, setDraftPoints] = useState<[number, number][]>([]);
-  const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
-  const [dragSnapshot, setDragSnapshot] = useState<[number, number][] | null>(null);
+  const [tolerancePx, setTolerancePx] = useState<number>(UI.hitPx);
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [draft, setDraft] = useState<ImagePoint[]>([]);
+  const [redraw, setRedraw] = useState(false);
+  const [draftRedo, setDraftRedo] = useState<ImagePoint[]>([]);
+  const [histories, setHistories] = useState<Record<number, History>>({});
+  const [hover, setHover] = useState(-1);
+  const [selectedVertex, setSelectedVertex] = useState(-1);
+  const [preview, setPreview] = useState<{ index: number; point: ImagePoint } | null>(null);
+  const [snap, setSnap] = useState<ImagePoint | null>(null);
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [interaction, setInteraction] = useState<"pan" | "vertex" | null>(null);
   const [brightness, setBrightness] = useState(100);
   const [contrast, setContrast] = useState(100);
-  const [zoom, setZoom] = useState(1);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [showDetectedOverlay, setShowDetectedOverlay] = useState(false);
   const [showCandidates, setShowCandidates] = useState(true);
   const [showFinalPolygon, setShowFinalPolygon] = useState(true);
-  useEffect(() => {
-    setBrightness(100);
-    setContrast(100);
-    setZoom(1);
-    setEditMode("move");
-    setDraftPoints([]);
-    setHistory([]);
-    setDraggingIdx(null);
-    setDragSnapshot(null);
-    setSavedMsg(null);
-  function handleImageLoad(e: SyntheticEvent<HTMLImageElement>) {
-    try {
-      const img = e.currentTarget;
-      const c = document.createElement("canvas");
-      c.width = 32;
-      c.height = 32;
-      const ctx = c.getContext("2d");
-      if (!ctx) return;
-      ctx.drawImage(img, 0, 0, 32, 32);
-      const { data } = ctx.getImageData(0, 0, 32, 32);
-      let sum = 0;
-      for (let i = 0; i < data.length; i += 4) {
-        sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-      }
-      const avgLum = sum / (32 * 32);
-      if (avgLum < 115) {
-        setBrightness(155);
-        setContrast(120);
-      }
-    } catch {
-      // Ignore cross-origin canvas read errors
-    }
-  }
-
-  function clientToImageCoords(clientX: number, clientY: number): [number, number] | null {
-    const svg = svgRef.current;
-    if (!svg) return null;
-    const ctm = svg.getScreenCTM();
-    if (ctm) {
-      const pt = svg.createSVGPoint();
-      pt.x = clientX;
-      pt.y = clientY;
-      const svgPt = pt.matrixTransform(ctm.inverse());
-      return [
-        Math.max(0, Math.min(imageWidth, Math.round(svgPt.x))),
-        Math.max(0, Math.min(imageHeight, Math.round(svgPt.y))),
-      ];
-    }
-    const rect = svg.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return null;
-    const x = Math.round(((clientX - rect.left) / rect.width) * imageWidth);
-    const y = Math.round(((clientY - rect.top) / rect.height) * imageHeight);
-    return [
-      Math.max(0, Math.min(imageWidth, x)),
-      Math.max(0, Math.min(imageHeight, y)),
-    ];
-  }
-
-  function findNearestVertex(clientX: number, clientY: number): number | null {
-    const svg = svgRef.current;
-    if (!svg) return null;
-    const rect = svg.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return null;
-
-    let bestIdx: number | null = null;
-    let bestDist = Infinity;
-    points.forEach(([px, py], idx) => {
-      const sx = rect.left + (px / imageWidth) * rect.width;
-      const sy = rect.top + (py / imageHeight) * rect.height;
-      const d = Math.hypot(clientX - sx, clientY - sy);
-      if (d <= tolerancePx && d < bestDist) {
-        bestDist = d;
-        bestIdx = idx;
-      }
+  const [picking, setPicking] = useState(false);
+  const pickRequest = useRef<symbol | null>(null);
+  const gesture = useRef<Gesture | null>(null);
+  const frame = useRef(0);
+  const space = useRef(false);
+  const history = activeId === null ? EMPTY_HISTORY : histories[activeId] ?? EMPTY_HISTORY;
+  const snapTargets = useMemo(() => candidates.flatMap((c) =>
+    c.id === activeId && (editMode !== "draw" || redraw) ? [] : c.pixel_points), [candidates, activeId, editMode, redraw]);
+  const valid = useMemo(() => isPolygonValid(editMode === "draw" ? draft : points), [editMode, draft, points]);
+  const displayPoints = useMemo(() => editMode === "draw" ? draft : preview
+    ? points.map((p, i) => i === preview.index ? preview.point : p) : points, [editMode, draft, preview, points]);
+  const activeLabelPoint = useMemo(() => editMode !== "draw" && showFinalPolygon ? polygonLabelPoint(displayPoints) : null,
+    [editMode, showFinalPolygon, displayPoints]);
+  const unit = camera.scale ? 1 / camera.scale : 1;
+  const midpoints = useMemo(() => {
+    if (editMode !== "move" || !showFinalPolygon) return [];
+    return points.flatMap(([x, y], idx) => {
+      const next = points[(idx + 1) % points.length];
+      const point: ImagePoint = [(x + next[0]) / 2, (y + next[1]) / 2];
+      return nearestVertex(points, point, (tolerancePx + UI.midpointPx) * unit) < 0 ? [{ point, idx }] : [];
     });
-    return bestIdx;
+  }, [editMode, points, showFinalPolygon, tolerancePx, unit]);
+  const k = candidates.find((c) => c.id === activeId)?.index ?? 1;
+  const palette = PALETTES[(k - 1) % PALETTES.length];
+
+  useEffect(() => {
+    setHover(-1);
+    setSelectedVertex(-1);
+    setSnap(null);
+  }, [activeId]);
+    
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    function wheel(e: WheelEvent) {
+      e.preventDefault();
+      if (gesture.current) return;
+      const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1);
+      setSnap(null);
+      setHover(-1);
+      zoomAt(Math.exp(-Math.max(-180, Math.min(180, delta)) * 0.0025), [e.clientX, e.clientY]);
+    }
+    viewport.addEventListener("wheel", wheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", wheel);
+  }, [viewportRef, zoomAt]);
+
+  useEffect(() => () => {
+    cancelAnimationFrame(frame.current);
+    pickRequest.current = null;
+  }, []);
+
+  function cancelGesture() {
+    cancelAnimationFrame(frame.current);
+    const id = gesture.current?.id;
+    gesture.current = null;
+    if (id !== undefined && viewportRef.current?.hasPointerCapture(id)) viewportRef.current.releasePointerCapture(id);
+    setPreview(null);
+    setSnap(null);
+    setInteraction(null);
+    setHover(-1);
   }
-      }
-      return;
-    }
 
-    if (editMode === "move") {
-      const idx = findNearestVertex(e.clientX, e.clientY);
-      if (idx !== null) {
-        e.currentTarget.setPointerCapture(e.pointerId);
-        setDraggingIdx(idx);
-        setDragSnapshot(points);
-      }
-      return;
-    }
+  function setMode(mode: EditMode, replace = false) {
+    cancelGesture();
+    pickRequest.current = null;
+    setPicking(false);
+    setSavedMsg(null);
+    setError(null);
+    setDraft([]);
+    setDraftRedo([]);
+    setSelectedVertex(-1);
+    setRedraw(replace);
+    if (mode !== "view") setShowFinalPolygon(true);
+    setEditMode(mode);
+  }
 
-    if (editMode === "delete") {
-      const idx = findNearestVertex(e.clientX, e.clientY);
-      if (idx !== null && points.length > 3) {
-        commitWithHistory(points.filter((_, i) => i !== idx));
-      }
-      return;
+  useEffect(() => {
+    function setSpace(held: boolean) {
+      space.current = held;
+      setSpaceHeld(held);
+      if (held) { setSnap(null); setHover(-1); }
     }
-      if (points.length < 3) {
-        commitWithHistory([...points, pt]);
+    function keydown(e: KeyboardEvent) {
+      if (e.code === "Escape") {
+        if (gesture.current) cancelGesture();
+        else if (editMode === "pick" || editMode === "draw") setMode("move");
         return;
       }
-      let bestEdgeIdx = 0;
-      let bestDist = Infinity;
-      let bestProj: [number, number] = pt;
-      for (let i = 0; i < points.length; i++) {
-        const a = points[i];
-        const b = points[(i + 1) % points.length];
-        const { dist, proj } = distancePointToSegment(pt, a, b);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestEdgeIdx = i + 1;
-          bestProj = proj;
-        }
-      }
-      const nextPts = [...points];
-      nextPts.splice(bestEdgeIdx, 0, bestProj);
-      commitWithHistory(nextPts);
+      const viewport = viewportRef.current;
+      if (e.code !== "Space" || !viewport || (e.target as HTMLElement | null)?.closest("input, textarea, select, [contenteditable]") ||
+          (!viewport.matches(":hover") && !viewport.contains(document.activeElement))) return;
+      e.preventDefault();
+      setSpace(true);
+    }
+    const keyup = (e: KeyboardEvent) => { if (e.code === "Space") setSpace(false); };
+    const blur = () => { setSpace(false); cancelGesture(); };
+    window.addEventListener("keydown", keydown);
+    window.addEventListener("keyup", keyup);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", keydown);
+      window.removeEventListener("keyup", keyup);
+      window.removeEventListener("blur", blur);
+    };
+  }, [editMode, viewportRef]);
+
+  function handleImageLoad(e: SyntheticEvent<HTMLImageElement>) {
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 32;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(e.currentTarget, 0, 0, 32, 32);
+      const { data } = ctx.getImageData(0, 0, 32, 32);
+      let luminance = 0;
+      for (let i = 0; i < data.length; i += 4) luminance += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      if (luminance / (32 * 32) < 115) { setBrightness(155); setContrast(120); }
+    } catch {
+      // Ignore cross-origin canvas read errors.
     }
   }
 
-  function handlePointerMove(e: PointerEvent<SVGSVGElement>) {
-    if (editMode !== "move" || draggingIdx === null) return;
-
-    onChangePoints(points.map((p, idx) => (idx === draggingIdx ? pt : p)));
-  }
-
-  function handlePointerUp(e: PointerEvent<SVGSVGElement>) {
-    if (draggingIdx !== null) {
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore if not captured
-      }
-      if (dragSnapshot) {
-        setHistory((prev) => [...prev.slice(-29), dragSnapshot]);
-      }
-      setDraggingIdx(null);
-      setDragSnapshot(null);
-      setSavedMsg(null);
+  function commit(next: ImagePoint[]) {
+    if (activeId === null) return false;
+    if (next.length === points.length && next.every((p, i) => samePoint(p, points[i]))) return true;
+    if (!isPolygonValid(next)) {
+      setError("Perubahan dibatalkan: poligon berpotongan, bertumpuk, atau luasnya terlalu kecil.");
+      return false;
     }
+    setHistories((all) => ({ ...all, [activeId]: { undo: [...history.undo.slice(1 - UI.historyLimit), points], redo: [] } }));
+    onChangePoints(next);
+    setSavedMsg(null);
+    setError(null);
+    return true;
   }
 
-  function handleAddMidpoint(afterIdx: number) {
-    if (editMode !== "move") return;
-    const p1 = points[afterIdx];
-    const p2 = points[(afterIdx + 1) % points.length];
-    const mid: [number, number] = [
-      Math.round((p1[0] + p2[0]) / 2),
-      Math.round((p1[1] + p2[1]) / 2),
-    ];
-    const next = [...points];
-    next.splice(afterIdx + 1, 0, mid);
-    commitWithHistory(next);
-  }
-
-  function handleRemoveVertex(idx: number) {
-    if (points.length <= 3) return;
-    commitWithHistory(points.filter((_, i) => i !== idx));
-  }
-
-  function handleUndo() {
+  function playHistory(direction: "undo" | "redo") {
     if (editMode === "draw") {
-      if (draftPoints.length === 0) return;
-      const nextDraft = draftPoints.slice(0, -1);
-      setDraftPoints(nextDraft);
-      if (nextDraft.length >= 3) onChangePoints(nextDraft);
+      if (direction === "undo" && draft.length) {
+        setDraft(draft.slice(0, -1));
+        setDraftRedo([...draftRedo, draft[draft.length - 1]]);
+      } else if (direction === "redo" && draftRedo.length) {
+        setDraft([...draft, draftRedo[draftRedo.length - 1]]);
+        setDraftRedo(draftRedo.slice(0, -1));
+      }
+    } else if (activeId !== null && history[direction].length) {
+      const source = history[direction];
+      const other = direction === "undo" ? "redo" : "undo";
+      setHistories((all) => ({ ...all, [activeId]: { [direction]: source.slice(0, -1), [other]: [...history[other], points] } as History }));
+      onChangePoints(source[source.length - 1]);
+      setSelectedVertex(-1);
+    }
+    setError(null);
+    setSavedMsg(null);
+    setSnap(null);
+  }
+
+  const inImage = ([x, y]: ImagePoint) => x >= 0 && x <= imageWidth && y >= 0 && y <= imageHeight;
+  const clampImage = ([x, y]: ImagePoint): ImagePoint => [Math.max(0, Math.min(imageWidth, x)), Math.max(0, Math.min(imageHeight, y))];
+  const sample = (e: PointerEvent<HTMLDivElement>): PointerSample => ({ client: [e.clientX, e.clientY], noSnap: e.altKey });
+  const vertexAt = (pt: ImagePoint) => showFinalPolygon ? nearestVertex(points, pt, tolerancePx * unit) : -1;
+
+  function snapTarget(pt: ImagePoint, noSnap: boolean) {
+    if (!snapEnabled || noSnap) return null;
+    return snapTargets[nearestVertex(snapTargets, pt, UI.snapPx * unit)] ?? null;
+  }
+
+  function drawPoint(pt: ImagePoint, noSnap: boolean) {
+    const target = snapTarget(pt, noSnap);
+    return target && canAppendVertex(draft, target) ? target : null;
+  }
+
+  function movePoint(g: Extract<Gesture, { kind: "vertex" }>, input: PointerSample) {
+    const image = camera.toImage(input.client);
+    if (!image) return null;
+    const raw = clampImage([image[0] + g.offset[0], image[1] + g.offset[1]]);
+    const target = snapTarget(raw, input.noSnap);
+    if (target && g.snap?.target !== target) {
+      g.snap = { target, valid: isPolygonValid(points.map((p, i) => i === g.index ? target : p)) };
+    }
+    const snapped = target && g.snap?.valid ? target : null;
+    return { point: snapped ?? raw, snapped };
+  }
+
+  function insertPoint(pt: ImagePoint, noSnap: boolean) {
+    const target = snapTarget(pt, noSnap);
+    const edge = closestEdge(points, target ?? pt);
+    if (!edge || edge.distance > tolerancePx * unit) return null;
+    const next = [...points];
+    next.splice(edge.index, 0, target ?? edge.point);
+    return { next, target };
+  }
+
+  function removeVertex(index: number) {
+    if (points.length <= 3) { setError("Poligon harus memiliki minimal tiga vertex."); return; }
+    if (commit(points.filter((_, i) => i !== index))) setSelectedVertex(-1);
+  }
+
+  async function pickParcel(pt: ImagePoint) {
+    if (pickRequest.current) return;
+    const request = Symbol();
+    pickRequest.current = request;
+    setPicking(true);
+    setError(null);
+    setSavedMsg(null);
+    try {
+      const { detectParcelFromClick } = await import("../utils/clientVision");
+      if (pickRequest.current !== request) return;
+      const result = await detectParcelFromClick(imageUrl, pt[0], pt[1]);
+      if (pickRequest.current !== request) return;
+      if (onAddPolygon(result) === "duplicate") setError("Bidang ini sudah ditambahkan. Klik bidang lain untuk melanjutkan.");
+      else setSavedMsg("Bidang ditambahkan · klik bidang berikutnya");
+    } catch (err) {
+      if (pickRequest.current === request) setError(err instanceof Error ? err.message : "Gagal mendeteksi bidang di titik ini.");
+    } finally {
+      if (pickRequest.current === request) {
+        pickRequest.current = null;
+        setPicking(false);
+      }
+    }
+  }
+
+  function finishDrawing() {
+    if (!valid) return;
+    if (redraw) {
+      if (!commit(draft)) return;
+    } else {
+      try {
+        if (onAddPolygon(draft) === "duplicate") { setError("Bidang ini sudah ada. Ubah gambar atau tekan Escape."); return; }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Gagal menambahkan bidang.");
+        return;
+      }
+    }
+    setMode("move");
+    setSavedMsg(redraw ? "Poligon diperbarui" : "Bidang manual ditambahkan");
+  }
+
+  function handlePointerDown(e: PointerEvent<HTMLDivElement>) {
+    if (gesture.current || (e.button !== 0 && e.button !== 1)) return;
+    const start: ImagePoint = [e.clientX, e.clientY];
+    const position = camera.toImage(start);
+    if (!position) return;
+    const base = { id: e.pointerId, start, moved: false };
+    const target = e.target as Element;
+    const midpoint = target.closest("[data-midpoint]")?.getAttribute("data-midpoint");
+    const parcelId = target.closest("[data-parcel]")?.getAttribute("data-parcel");
+    const index = vertexAt(position);
+    if (e.button === 1 || space.current || editMode === "view" || (!inImage(position) && index < 0)) {
+      gesture.current = { ...base, kind: "pan", offset: camera.offset,
+        selectId: editMode === "view" && e.button === 0 && !space.current && parcelId != null ? Number(parcelId) : undefined };
+    } else if (editMode === "move" && index >= 0) {
+      setSelectedVertex(index);
+      gesture.current = { ...base, kind: "vertex", index, offset: [points[index][0] - position[0], points[index][1] - position[1]] };
+    } else if (editMode === "move" && midpoint == null) {
+      gesture.current = { ...base, kind: "pan", offset: camera.offset, selectId: parcelId != null ? Number(parcelId) : undefined };
+    } else {
+      gesture.current = { ...base, kind: "click", mode: editMode, midpoint: midpoint != null ? Number(midpoint) : undefined };
+    }
+    setInteraction(gesture.current.kind === "click" ? null : gesture.current.kind);
+    if (gesture.current.kind === "pan") { setSnap(null); setHover(-1); }
+    e.preventDefault();
+    e.currentTarget.focus({ preventScroll: true });
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function trackGesture(g: Gesture, client: ImagePoint) {
+    if (Math.hypot(client[0] - g.start[0], client[1] - g.start[1]) >= UI.clickSlopPx) g.moved = true;
+  }
+
+  function pan(g: Extract<Gesture, { kind: "pan" }>, client: ImagePoint) {
+    camera.panTo([g.offset[0] + client[0] - g.start[0], g.offset[1] + client[1] - g.start[1]]);
+  }
+
+  function handlePointerMove(e: PointerEvent<HTMLDivElement>) {
+    const g = gesture.current;
+    if (g && g.id !== e.pointerId) return;
+    const input = sample(e);
+    if (g) trackGesture(g, input.client);
+    cancelAnimationFrame(frame.current);
+    frame.current = requestAnimationFrame(() => {
+      if (g) {
+        if (gesture.current !== g || !g.moved) return;
+        if (g.kind === "pan") pan(g, input.client);
+        if (g.kind === "vertex") {
+          const move = movePoint(g, input);
+          if (move) { setPreview({ index: g.index, point: move.point }); setSnap(move.snapped); }
+        }
+        return;
+      }
+      const pt = camera.toImage(input.client);
+      if (!pt || space.current) return;
+      setHover(editMode === "move" || editMode === "delete" ? vertexAt(pt) : -1);
+      const insertion = inImage(pt) && editMode === "add" && showFinalPolygon ? insertPoint(pt, input.noSnap) : null;
+      setSnap(!inImage(pt) ? null : editMode === "draw" ? drawPoint(pt, input.noSnap)
+        : insertion?.target && isPolygonValid(insertion.next) ? insertion.target : null);
+    });
+  }
+
+  function handlePointerUp(e: PointerEvent<HTMLDivElement>) {
+    const g = gesture.current;
+    if (!g || g.id !== e.pointerId) return;
+    const input = sample(e);
+    trackGesture(g, input.client);
+    cancelGesture();
+    if (g.kind === "pan") {
+      if (g.moved) pan(g, input.client);
+      else if (g.selectId !== undefined) { setError(null); setSavedMsg(null); onSelectActiveId(g.selectId); }
       return;
     }
-    if (history.length === 0) return;
-    const prev = history[history.length - 1];
-    setHistory((h) => h.slice(0, -1));
-    onChangePoints(prev);
+    if (g.kind === "vertex") {
+      const move = g.moved ? movePoint(g, input) : null;
+      if (move) commit(points.map((p, i) => i === g.index ? move.point : p));
+      return;
+    }
+    if (g.moved || space.current) return;
+    const pt = camera.toImage(input.client);
+    if (!pt) return;
+    if (g.mode === "delete") {
+      const index = vertexAt(pt);
+      if (index >= 0) removeVertex(index);
+    } else if (inImage(pt)) {
+      if (g.mode === "pick") void pickParcel(pt);
+      if (g.mode === "draw") {
+        const point = drawPoint(pt, input.noSnap) ?? pt;
+        if (!canAppendVertex(draft, point)) { setError("Titik ini membuat garis menumpuk atau berpotongan."); return; }
+        setDraft([...draft, point]);
+        setDraftRedo([]);
+        setError(null);
+      }
+      if (g.mode === "add" && showFinalPolygon) {
+        const entry = insertPoint(pt, input.noSnap);
+        if (entry) commit(entry.next);
+        else setError("Klik lebih dekat ke sisi poligon untuk menambah vertex.");
+      }
+      if (g.mode === "move" && g.midpoint !== undefined) {
+        const i = g.midpoint;
+        const a = points[i];
+        const b = points[(i + 1) % points.length];
+        const mid: ImagePoint = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+        const next = [...points];
+        next.splice(i + 1, 0, snapTarget(mid, input.noSnap) ?? mid);
+        commit(next);
+      }
+    }
   }
 
-  function handleReset() {
-    if (initialPoints.length < 3) return;
-    commitWithHistory(initialPoints);
-  }
-
-  function handleAutoFix() {
-    commitWithHistory(autoFixPolygon(points));
-  }
-
-  const canUndo = editMode === "draw" ? draftPoints.length > 0 : history.length > 0;
-  const polygonPointsAttr = activePoints.map(([x, y]) => `${x},${y}`).join(" ");
+  const stageStyle = { width: imageWidth * camera.scale, height: imageHeight * camera.scale,
+    transform: `translate3d(${camera.x}px, ${camera.y}px, 0)` };
+  const filter = `brightness(${brightness}%) contrast(${contrast}%)`;
+  const hints: Record<EditMode, string> = {
+    move: "Geser vertex, klik (+) untuk menambah sudut, atau klik kanan pada vertex untuk menghapusnya.",
+    add: "Klik dekat sisi poligon untuk menambah vertex.",
+    delete: "Klik vertex yang ingin dihapus.",
+    view: "Geser gambar dengan drag. Klik poligon untuk memilihnya.",
+    draw: `Klik sudut bidang (${draft.length} titik), lalu pilih Selesai Gambar.`,
+    pick: picking ? "Mendeteksi bidang…" : "Klik di dalam bidang untuk menambahkannya, lalu klik bidang berikutnya.",
+  };
+  const cursor = interaction ? "grabbing" : spaceHeld ? "grab" : hover >= 0 && editMode === "move" ? "move"
+    : (editMode === "move" || editMode === "view") ? "grab" : editMode === "delete" ? "not-allowed" : "crosshair";
 
   return (
-    <div className="editor-page" style={{ marginTop: 18 }}>
-      <div className="editor-header-row">
-        <h2 className="section-heading" style={{ marginBottom: 0 }}>Polygon Editor</h2>
-        <div className="detected-count-badge" title="Jumlah luas/bidang yang terdeteksi pada gambar ini">
-          Bidang terdeteksi: <strong>{candidates.length}</strong>
-        </div>
-      </div>
-
-      {isCalibrated ? (
-        <div className="info-banner-calibrated">
-          Skala dihitung dari luas resmi. Satuan dalam meter persegi (<strong>m²</strong>).
-        </div>
-      ) : (
-        <div className="warning-banner">
-          Koordinat dan luas dalam <strong>piksel</strong> gambar. Ini bukan koordinat geografis dan luasnya bukan meter persegi.
-        </div>
-      )}
-
-      <div className="legend-row">
-        <button
-          type="button"
-          className={`legend-toggle ${showDetectedOverlay ? "active" : ""}`}
-          onClick={() => setShowDetectedOverlay((v) => !v)}
-          title="Tampilkan/sembunyikan garis batas terdeteksi"
-        >
-          <span className="legend-swatch swatch-blue" /> Garis batas terdeteksi
-        </button>
-        <button
-          type="button"
-          className={`legend-toggle ${showCandidates ? "active" : ""}`}
-          onClick={() => setShowCandidates((v) => !v)}
-          title="Tampilkan/sembunyikan kontur kandidat"
-        >
-          <span className="legend-swatch swatch-orange" /> Kontur kandidat
-        </button>
-        <button
-          type="button"
-          className={`legend-toggle ${showFinalPolygon ? "active" : ""}`}
-          onClick={() => setShowFinalPolygon((v) => !v)}
-          title="Tampilkan/sembunyikan polygon final"
-        >
-          <span className="legend-swatch swatch-amber" /> Polygon final
-        </button>
-
-      </div>
-
-      {/* Toolbar Kecerahan, Kontras, Zoom, Klik Titik Manual & Simpan */}
-      <div className="interactive-overlay-wrap" style={{ marginBottom: 14 }}>
+    <div className="editor-page">
+      <header className="editor-header-row">
+        <h2 className="section-heading">Polygon Editor</h2>
+        <span className="detected-count-badge"><strong>{candidates.length}</strong> bidang</span>
+      </header>
+      <div className="interactive-overlay-wrap">
         <div className="overlay-toolbar">
-          <span className="muted-sm">
-
-                : "Geser titik biru untuk edit · Klik (+) tambah sudut · Klik kanan hapus sudut"}
-          </span>
+          <div className="legend-row" role="group" aria-label="Lapisan gambar">
+            <span className="legend-label">Lapisan</span>
+            <div className="legend-options">
+              <button type="button" className="legend-toggle" aria-pressed={showDetectedOverlay} onClick={() => setShowDetectedOverlay((v) => !v)}>
+                <span className="legend-swatch swatch-detected" aria-hidden="true" /> Batas terdeteksi
+              </button>
+              <button type="button" className="legend-toggle" aria-pressed={showCandidates} onClick={() => setShowCandidates((v) => !v)}>
+                <span className="legend-swatch swatch-candidate" aria-hidden="true" /> Kontur kandidat
+              </button>
+              <button type="button" className="legend-toggle" aria-pressed={showFinalPolygon} onClick={() => setShowFinalPolygon((v) => !v)}>
+                <span className="legend-swatch swatch-final" aria-hidden="true" /> Poligon final
+              </button>
+            </div>
+          </div>
           <div className="overlay-actions">
-            {savedMsg && <span className="saved-pill">{savedMsg}</span>}
-            <button
-              type="button"
-
-              onClick={() => {
-                setPickError(null);
-                setEditMode((m) => (m === "pick" ? "move" : "pick"));
-              }}
-              disabled={picking}
-            >
-              {editMode === "pick" ? "Batal Pilih Kotak" : "Klik Kotak Bidang"}
+            <button type="button" className={editMode === "pick" ? "primary-btn" : "secondary-btn"}
+              onClick={() => setMode(editMode === "pick" ? "move" : "pick")}>
+              {editMode === "pick" ? "Selesai Pilih Bidang" : "Pilih Bidang"}
             </button>
-            <button
-              type="button"
-              className={editMode === "draw" ? "primary-btn" : "secondary-btn"}
-              onClick={() => {
-                if (editMode === "draw") {
-                  if (draftPoints.length >= 3) {
-                    commitWithHistory(draftPoints);
-                  }
-                  setEditMode("move");
-                  setDraftPoints([]);
-                } else {
-                  setDraftPoints([]);
-                  setEditMode("draw");
-                }
-              }}
-            >
+            <button type="button" className={editMode === "draw" ? "primary-btn" : "secondary-btn"}
+              disabled={editMode === "draw" && !valid} onClick={() => editMode === "draw" ? finishDrawing() : setMode("draw")}>
               {editMode === "draw" ? "Selesai Gambar" : "Klik Titik Manual"}
             </button>
-            <button
-              type="button"
-              className="primary-btn"
-              onClick={() => setSavedMsg("Garis tersimpan")}
-              disabled={points.length < 3}
-            >
-              Simpan Garis
-            </button>
+            <button type="button" className="primary-btn" disabled={!valid || editMode === "draw" || activeId === null}
+              onClick={() => setSavedMsg("Garis tersimpan")}>Simpan Garis</button>
           </div>
         </div>
-        {pickError && (
-          <div className="error-banner" style={{ marginTop: 4 }}>
-            {pickError}
+        <div className="overlay-guide">
+          <div className="overlay-guide-row">
+            <p><strong>Petunjuk:</strong> {hints[editMode]}</p>
+            {savedMsg && <span className="saved-pill" role="status">{savedMsg}</span>}
           </div>
-        )}
-
-        <div className="brightness-bar">
-          <label className="slider-label">
-            Kecerahan ({brightness}%)
-            <input
-              type="range"
-              min={80}
-              max={250}
-              value={brightness}
-              onChange={(e) => setBrightness(Number(e.target.value))}
-            />
-          </label>
-          <label className="slider-label">
-            Kontras ({contrast}%)
-            <input
-              type="range"
-              min={80}
-              max={200}
-              value={contrast}
-              onChange={(e) => setContrast(Number(e.target.value))}
-            />
-          </label>
-          <button
-            type="button"
-            className="secondary-btn"
-            onClick={() => {
-              if (brightness > 110) {
-                setBrightness(100);
-                setContrast(100);
-              } else {
-                setBrightness(160);
-                setContrast(125);
-              }
-            }}
-          >
-            {brightness > 110 ? "Reset Cahaya" : "Terangkan"}
-          </button>
-
-          <div className="zoom-controls">
-            <button
-              type="button"
-              className="secondary-btn"
-              title="Zoom Out"
-              onClick={() => setZoom((z) => Math.max(1, Number((z - 0.25).toFixed(2))))}
-              disabled={zoom <= 1}
-            >
-              -
-            </button>
-            <span className="muted-sm">{Math.round(zoom * 100)}%</span>
-            <button
-              type="button"
-              className="secondary-btn"
-              title="Zoom In"
-              onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
-              disabled={zoom >= 4}
-            >
-              +
-            </button>
-            {zoom > 1 && (
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={() => setZoom(1)}
-              >
-                Reset
-              </button>
-            )}
-          </div>
+          <ul className="overlay-shortcuts" aria-label="Pintasan editor">
+            <li>Scroll untuk zoom</li>
+            <li><kbd>Space</kbd> + seret atau tombol tengah untuk menggeser gambar</li>
+            <li><kbd>Alt</kbd> lewati snapping</li>
+            <li><kbd>Esc</kbd> batalkan mode</li>
+          </ul>
         </div>
       </div>
+      {error && <div className="error-banner" role="alert">{error}</div>}
 
       <div className="editor-layout">
-        <div className="editor-dual-canvas">
+        <div className="editor-dual-canvas" style={{ "--image-ratio": `${imageWidth} / ${imageHeight}` } as CSSProperties}>
           <div className="editor-canvas-card">
             <div className="canvas-panel-label">Gambar Asli (Belum Didigitasi)</div>
             <div className="svg-viewport">
-              <div className="svg-stage" style={{ width: `${zoom * 100}%` }}>
-                <img
-                  src={imageUrl}
-                  alt="Gambar Asli Belum Didigitasi"
-                  className="stage-img"
-                  draggable={false}
-                  style={{
-                    filter: `brightness(${brightness}%) contrast(${contrast}%)`,
-                  }}
-                />
+              <div className="svg-stage" style={stageStyle}>
+                <img src={imageUrl} alt="Gambar Asli Belum Didigitasi" className="stage-img" draggable={false} style={{ filter }} />
               </div>
             </div>
           </div>
-
           <div className="editor-canvas-card">
             <div className="canvas-panel-label">Hasil Deteksi &amp; Editor Poligon</div>
-            <div className="svg-viewport">
-              <div className="svg-stage" style={{ width: `${zoom * 100}%` }}>
-                <img
-                  src={showDetectedOverlay && overlayImageUrl ? overlayImageUrl : imageUrl}
-                  alt="Peta Bidang"
-                  className="stage-img"
-                  crossOrigin="anonymous"
-                  onLoad={handleImageLoad}
-                  draggable={false}
-                  style={{
-                    filter: `brightness(${brightness}%) contrast(${contrast}%)`,
-                  }}
-                />
-                <svg
-                  ref={svgRef}
-                  viewBox={`0 0 ${imageWidth} ${imageHeight}`}
-                  preserveAspectRatio="none"
-                  onClick={handleSvgClick}
-                  onPointerDown={handlePointerDown}
-                  onPointerMove={handlePointerMove}
-                  onPointerUp={handlePointerUp}
-                  onPointerLeave={handlePointerUp}
-                >
-
-                      strokeWidth={strokeWidth}
-                      strokeLinejoin="round"
-                    />
-                  )}
-
-                  {showFinalPolygon && editMode === "draw" && activePoints.length === 2 && (
-                    <polyline
-                      points={polygonPointsAttr}
-                      fill="none"
-                      strokeWidth={strokeWidth}
-                    />
-                  )}
-
-                  {/* Midpoint handles in move mode */}
-                  {showFinalPolygon &&
-                    editMode === "move" &&
-                    activePoints.map((pt, idx) => {
-                      const nextPt = activePoints[(idx + 1) % activePoints.length];
-                      const mx = (pt[0] + nextPt[0]) / 2;
-                      const my = (pt[1] + nextPt[1]) / 2;
-                      return (
-                        <circle
-                          key={`mid-${idx}`}
-                          cx={mx}
-                          cy={my}
-                          r={midRadius}
-                          fill="#ffffff"
-                          className="mid-handle"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleAddMidpoint(idx);
-                          }}
-                        />
-                      );
-                    })}
-                  {showFinalPolygon &&
-                    activePoints.map(([x, y], idx) => (
-                      <g key={`v-${idx}`}>
-                        <circle
-                          cx={x}
-                          cy={y}
-                          r={vertexRadius}
-
-                          className="vertex-handle"
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            handleRemoveVertex(idx);
-                          }}
-                        />
-                        <text
-                          x={x + vertexRadius + 3}
-                          y={y - vertexRadius - 2}
-                          fontSize={fontSize}
-                          fontWeight="700"
-                          stroke="#ffffff"
-                          strokeWidth={Math.max(2, fontSize * 0.22)}
-                          paintOrder="stroke"
-                          style={{ pointerEvents: "none", userSelect: "none" }}
-                        >
-
-                        </text>
+            <div className="svg-viewport editor-viewport" ref={viewportRef} tabIndex={0} aria-label="Area kerja digitasi"
+              style={{ cursor }} onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={handlePointerUp}
+              onPointerCancel={(e) => { if (gesture.current?.id === e.pointerId) cancelGesture(); }}
+              onLostPointerCapture={(e) => { if (gesture.current?.id === e.pointerId) cancelGesture(); }}
+              onPointerLeave={() => { if (!gesture.current) cancelGesture(); }}
+              onAuxClick={(e) => { if (e.button === 1) e.preventDefault(); }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                if (gesture.current || space.current || (editMode !== "move" && editMode !== "delete")) return;
+                const p = camera.toImage([e.clientX, e.clientY]);
+                const i = p ? vertexAt(p) : -1;
+                if (i >= 0) removeVertex(i);
+              }}>
+              <div className="svg-stage" style={stageStyle}>
+                <img src={showDetectedOverlay && overlayImageUrl ? overlayImageUrl : imageUrl} alt="Peta Bidang"
+                  className="stage-img" crossOrigin="anonymous" onLoad={handleImageLoad} draggable={false} style={{ filter }} />
+                {!!camera.scale && <svg className={`stage-svg mode-${editMode}`} viewBox={`0 0 ${imageWidth} ${imageHeight}`} preserveAspectRatio="none">
+                  {showCandidates && <OtherParcels candidates={candidates} activeId={editMode === "draw" && !redraw ? null : activeId} unit={unit} />}
+                  {showFinalPolygon && <g pointerEvents="none">
+                    {displayPoints.length >= 3 ? <polygon points={pointList(displayPoints)} fill={palette.fill}
+                      stroke={palette.stroke} strokeWidth={UI.selectedStrokePx} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+                      : displayPoints.length === 2 && <polyline points={pointList(displayPoints)} fill="none"
+                        stroke={palette.stroke} strokeWidth={UI.selectedStrokePx} vectorEffect="non-scaling-stroke" />}
+                    {!preview && midpoints.map(({ point: [x, y], idx }) => (
+                      <g key={idx} data-midpoint={idx} className={interaction || spaceHeld ? "" : "mid-handle"}>
+                        <circle cx={x} cy={y} r={UI.midpointPx * unit} fill="#fff" stroke={palette.stroke} strokeWidth={1} vectorEffect="non-scaling-stroke" />
+                        <path d={`M ${x - unit * 1.5} ${y} h ${unit * 3} M ${x} ${y - unit * 1.5} v ${unit * 3}`}
+                          stroke={palette.stroke} strokeWidth={1} vectorEffect="non-scaling-stroke" />
                       </g>
                     ))}
-                </svg>
+                    {displayPoints.map((point, idx) => <Vertex key={idx} point={point} unit={unit} color={palette.stroke}
+                      label={editMode === "draw" || candidates.length <= 1 ? `${idx + 1}` : `K${k}-${idx + 1}`}
+                      hovered={idx === hover} selected={idx === selectedVertex} />)}
+                    <ParcelLabel point={activeLabelPoint} unit={unit} color={palette.stroke} index={k} />
+                  </g>}
+                  {snap && <g className="snap-marker" pointerEvents="none" aria-hidden="true">
+                    <circle cx={snap[0]} cy={snap[1]} r={UI.snapMarkerPx * unit} fill="none" stroke="#fff" strokeWidth={4} vectorEffect="non-scaling-stroke" />
+                    <circle cx={snap[0]} cy={snap[1]} r={UI.snapMarkerPx * unit} fill="none" stroke="#0f8a57" strokeWidth={2} vectorEffect="non-scaling-stroke" />
+                  </g>}
+                </svg>}
               </div>
             </div>
           </div>
         </div>
-
         <aside className="editor-controls-stack">
           <div className="editor-controls-card">
-            <div className="control-group">
-              <label className="control-label">Polygon aktif</label>
-              <select
-                className="form-select"
-                value={activeId ?? ""}
-                onChange={(e) => onSelectActiveId(Number(e.target.value))}
-              >
-                {candidates.map((c, idx) => (
-                  <option key={c.id} value={c.id}>
-                    K{idx + 1}
-                  </option>
-                ))}
+            <label className="control-group"><span className="control-label">Poligon aktif</span>
+              <select className="form-select" value={activeId ?? ""} disabled={editMode === "draw" || picking || !candidates.length}
+                onChange={(e) => { setError(null); setSavedMsg(null); onSelectActiveId(Number(e.target.value)); }}>
+                {!candidates.length && <option value="">Belum ada bidang</option>}
+                {candidates.map((c) => <option key={c.id} value={c.id}>K{c.index}</option>)}
               </select>
-            </div>
-
+            </label>
             <div className="control-group">
-              <label className="control-label" htmlFor="official-area-input">
-                Luas resmi pada surat ukur (m²)
-              </label>
-              <input
-                id="official-area-input"
-                type="text"
-                inputMode="decimal"
-                className={`form-input ${inputHasError ? "input-error" : ""}`}
-                placeholder="Contoh: 120"
-                value={officialAreaInput}
-                onChange={(e) => onChangeOfficialAreaInput(e.target.value)}
-              />
-              {inputHasError && (
-                <div className="field-error-text">
-                  Harus berupa angka lebih dari 0.
-                </div>
-              )}
-              <button
-                type="button"
-                className="primary-btn full-width"
-                style={{ marginTop: 8 }}
-                disabled={parsedInputArea === null || pixelArea <= 0}
-                onClick={onLockScaleFromOfficialArea}
-              >
-                {isScaleLocked
-                  ? "Perbarui & Kunci Skala dari Luas Resmi"
-                  : "Terapkan Skala dari Luas Resmi"}
-              </button>
-              {isScaleLocked && metersPerPixel !== null && (
-                <div className="scale-lock-pill">
-                  Skala terkunci ({formatScaleMPerPx(metersPerPixel, 4)} m/px)
-                </div>
-              )}
-            </div>
-
-            <div className="control-group">
-              <label className="control-label">Mode edit</label>
+              <span className="control-label">Mode edit</span>
               <div className="radio-stack">
-                {(
-                  [
-                    ["move", "Geser vertex"],
-                    ["add", "Tambah vertex"],
-                    ["delete", "Hapus vertex"],
-                    ["pick", "Pilih bidang (klik kotak)"],
-                    ["view", "Hanya lihat"],
-                  ] as const
-                ).map(([val, label]) => (
-                  <label key={val} className="radio-option">
-                    <input
-                      type="radio"
-                      name="editMode"
-                      checked={editMode === val}
-                      onChange={() => setEditMode(val)}
-                    />
-                    <span>{label}</span>
+                {([ ["move", "Geser vertex"], ["add", "Tambah vertex"], ["delete", "Hapus vertex"],
+                  ["pick", "Pilih bidang (klik kotak)"], ["view", "Hanya lihat"] ] as const).map(([mode, label]) => (
+                  <label key={mode} className="radio-option">
+                    <input type="radio" name="editMode" checked={editMode === mode} disabled={activeId === null && (mode === "add" || mode === "delete")}
+                      onChange={() => setMode(mode)} /> <span>{label}</span>
                   </label>
                 ))}
               </div>
             </div>
-
-            <div className="control-group">
-              <div className="slider-header">
-                <label className="control-label">Toleransi klik vertex (px layar)</label>
-                <span className="slider-val">{tolerancePx}</span>
-              </div>
-              <input
-                type="range"
-                min={6}
-                max={40}
-                value={tolerancePx}
-                onChange={(e) => setTolerancePx(Number(e.target.value))}
-                className="brand-slider"
-              />
-            </div>
-
-            <div>
-              <span className={valid ? "badge-valid" : "badge-invalid"}>
-                {valid ? "VALID" : "TIDAK VALID"}
-              </span>
-            </div>
-
+            <label className="control-group">
+              <span className="slider-header"><span className="control-label">Toleransi klik vertex</span><span className="slider-val">{tolerancePx} px</span></span>
+              <input type="range" min={UI.hitRangePx[0]} max={UI.hitRangePx[1]} value={tolerancePx}
+                onChange={(e) => setTolerancePx(Number(e.target.value))} className="brand-slider" />
+            </label>
+            <label className="radio-option"><input type="checkbox" checked={snapEnabled}
+              onChange={(e) => { setSnapEnabled(e.target.checked); setSnap(null); }} /> Snapping vertex ({UI.snapPx} px)</label>
+            <div><span className={valid ? "badge-valid" : "badge-invalid"}>{valid ? "VALID" : "TIDAK VALID"}</span></div>
             <div className="metric-grid">
-              <div className="metric-box">
-                <div className="metric-label">Vertex</div>
-                <div className="metric-value">{activePoints.length}</div>
-              </div>
-              <div className="metric-box">
-                <div className="metric-label">
-                  {isCalibrated ? "Luas (m²)" : "Luas (px²)"}
-                </div>
-                <div className={`metric-value ${isCalibrated ? "metric-value-m2" : ""}`}>
-                  {isCalibrated && areaM2 !== null
-                    ? `${formatAreaM2(areaM2)} m²`
-                    : formatPixelArea(pixelArea)}
-                </div>
-              </div>
+              <div className="metric-box"><div className="metric-label">Vertex</div><div className="metric-value">{displayPoints.length}</div></div>
+              <div className="metric-box"><div className="metric-label">Luas (px²)</div><div className="metric-value">{Math.round(computePixelArea(displayPoints)).toLocaleString("en-US")}</div></div>
             </div>
 
             {!isCalibrated ? (
@@ -762,47 +662,24 @@ export function InteractivePolygonOverlay({
               )
             )}
           </div>
-
           <div className="editor-controls-card">
             <div className="action-grid-2x2">
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={handleUndo}
-                disabled={!canUndo}
-              >
-                Undo
-              </button>
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={handleReset}
-              >
-                Reset polygon
-              </button>
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={handleAutoFix}
-              >
-                Perbaiki otomatis
-              </button>
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={onDeletePolygon}
-              >
-                Hapus polygon
-              </button>
+              <button type="button" className="secondary-btn" onClick={() => playHistory("undo")} disabled={editMode === "draw" ? !draft.length : !history.undo.length}>Undo</button>
+              <button type="button" className="secondary-btn" onClick={() => playHistory("redo")} disabled={editMode === "draw" ? !draftRedo.length : !history.redo.length}>Redo</button>
+              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => commit(initialPoints)}>Reset polygon</button>
+              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => {
+                const next = points.filter((point, i) => !i || Math.hypot(point[0] - points[i - 1][0], point[1] - points[i - 1][1]) >= 3);
+                if (next.length > 3 && Math.hypot(next[0][0] - next[next.length - 1][0], next[0][1] - next[next.length - 1][1]) < 3) next.pop();
+                if (commit(next)) setSelectedVertex(-1);
+              }}>Perbaiki otomatis</button>
+              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => setMode("draw", true)}>Gambar ulang</button>
+              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={onDeletePolygon}>Hapus polygon</button>
             </div>
-
-            <button
-              type="button"
-              className="primary-btn full-width"
-              onClick={onNextStep}
-              disabled={!valid}
-            >
+            <button type="button" className="primary-btn full-width" disabled={!valid || editMode === "draw" || picking} onClick={onNextStep}>
               Lanjut ke Kalibrasi &amp; CRS →
+            </button>
+            <button type="button" className="secondary-btn full-width" disabled={!candidates.length || editMode === "draw" || picking} onClick={onExport}>
+              Ekspor hasil digitasi ({candidates.length} bidang) →
             </button>
           </div>
         </aside>

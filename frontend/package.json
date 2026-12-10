@@ -9,6 +9,7 @@
     "preview": "vite preview --port 5173"
   },
   "dependencies": {
+    "@tarikjabiri/dxf": "2.10.1",
     "@turf/turf": "^7.5.1",
     "image-js": "^1.7.1",
     "jszip": "^3.10.2",
