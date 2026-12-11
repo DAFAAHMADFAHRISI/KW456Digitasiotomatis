@@ -4,9 +4,16 @@ import { buildBrowserGeoJson, buildBrowserShapefileZip, projectParcels } from ".
 
 export type BrowserExportResult = Omit<ExportResponse, "download_url"> & { blob: Blob };
 
+export function normalizeExportStem(customFilename: string | null | undefined): string {
+  let name = (customFilename ?? "").trim().replace(/\\/g, "/").split("/").pop() ?? "";
+  name = name.replace(/(?:_shp\.zip|\.geojson|\.gpkg|\.dxf|\.dwg|\.shp|\.zip)+$/i, "");
+  return name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "").slice(0, 100)
+    .replace(/[._-]+$/g, "") || "hasil_digitasi";
+}
+
 export async function exportInBrowser(payload: BatchExportPayload): Promise<BrowserExportResult> {
   const { export_format: format, projected_crs: crs } = payload;
-  const stem = payload.custom_filename.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "").slice(0, 100) || "hasil_digitasi_bidang";
+  const stem = normalizeExportStem(payload.custom_filename);
   const parcels = projectParcels(payload);
   if (format === "shapefile") return {
     requested_format: format, actual_format: format, filename: `${stem}_shp.zip`,

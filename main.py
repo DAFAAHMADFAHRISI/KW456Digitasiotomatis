@@ -4,7 +4,6 @@ import json
 import logging
 import re
 import uuid
-from datetime import datetime
 from pathlib import Path
 from typing import List, Literal, Optional, Tuple
 
@@ -51,6 +50,13 @@ app.add_middleware(
 )
 
 app.mount("/storage", StaticFiles(directory=str(STORAGE_ROOT)), name="storage")
+
+
+def normalize_export_stem(custom_filename: Optional[str]) -> str:
+    """Use a safe basename, removing an export extension before appending the chosen one."""
+    name = (custom_filename or "").strip().replace("\\", "/").split("/")[-1]
+    name = re.sub(r"(?:_shp\.zip|\.geojson|\.gpkg|\.dxf|\.dwg|\.shp|\.zip)+$", "", name, flags=re.IGNORECASE)
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")[:100].strip("._-") or "hasil_digitasi"
 
 
 class ExportPayload(BaseModel):
@@ -183,13 +189,7 @@ def export_cad(payload: ExportPayload) -> dict:
 
     pts = [(int(p[0]), int(p[1])) for p in payload.pixel_points]
 
-    raw_stem = (payload.custom_filename or "").strip()
-    if raw_stem:
-        clean_stem = Path(raw_stem).stem
-        clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", clean_stem).strip("._-")
-    else:
-        clean_stem = ""
-    stem = clean_stem or f"hasil_digitasi_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+    stem = normalize_export_stem(payload.custom_filename)
 
     attributes = {
         "nama_pemilik": payload.nama_pemilik or "",
@@ -227,8 +227,7 @@ def export_cad(payload: ExportPayload) -> dict:
 def export_batch(payload: BatchExportPayload) -> dict:
     if (payload.anchor_x is None) != (payload.anchor_y is None):
         raise HTTPException(status_code=422, detail="Isi kedua koordinat acuan X dan Y.")
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", payload.custom_filename.strip()).strip("._-")[:100]
-    stem = stem or f"hasil_digitasi_{uuid.uuid4().hex[:10]}"
+    stem = normalize_export_stem(payload.custom_filename)
     try:
         result = export_parcel_batch(
             parcels=[

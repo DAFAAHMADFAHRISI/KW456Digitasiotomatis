@@ -146,10 +146,13 @@ def export_parcel_batch(
                 for key, value in attrs.items():
                     if len(value.encode("utf-8")) > 254:
                         raise ValueError(f"{parcel.k_id}: atribut {key} melebihi batas Shapefile (254 byte). Gunakan GeoJSON atau GeoPackage.")
+            if parcel.official_area_m2 is not None and (not math.isfinite(parcel.official_area_m2) or parcel.official_area_m2 < 0.01):
+                raise ValueError(f"Luas resmi {parcel.k_id} tidak valid.")
             yield poly, {
                 **attrs, "id": parcel.k_id, "parcel_id": parcel.parcel_id,
                 "crs": target_projected_crs,
-                "luas_m2": round(poly.area if parcel.official_area_m2 is None else parcel.official_area_m2, 2),
+                "luas_m2": round(poly.area, 2),
+                **({"luas_resmi_m2": round(parcel.official_area_m2, 2)} if parcel.official_area_m2 is not None else {}),
             }
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -198,7 +201,7 @@ def export_parcel_batch(
             else:
                 shp_dir = Path(tmpdir) / "shapefile"
                 shp_dir.mkdir()
-                frame.rename(columns={"nama_pemilik": "nama_pemil"}).to_file(
+                frame.rename(columns={"nama_pemilik": "nama_pemil", "luas_resmi_m2": "resmi_m2"}).to_file(
                     shp_dir / f"{filename_stem}.shp", driver="ESRI Shapefile", encoding="UTF-8", index=False,
                 )
                 with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as archive:

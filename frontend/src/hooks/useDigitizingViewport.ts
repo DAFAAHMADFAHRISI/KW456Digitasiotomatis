@@ -21,8 +21,11 @@ export function useDigitizingViewport(imageWidth: number, imageHeight: number) {
   }
 
   const clampOffset = useCallback(([x, y]: ImagePoint, zoom: number): ImagePoint => {
-    const limitX = Math.max(0, (imageWidth * fit * zoom - width) / 2);
-    const limitY = Math.max(0, (imageHeight * fit * zoom - height) / 2);
+    const stageWidth = imageWidth * fit * zoom;
+    const stageHeight = imageHeight * fit * zoom;
+    // Permit some movement even at fitted zoom, without losing the image offscreen.
+    const limitX = Math.max(Math.min(stageWidth, width) * 0.15, (stageWidth - width) / 2);
+    const limitY = Math.max(Math.min(stageHeight, height) * 0.15, (stageHeight - height) / 2);
     return [Math.max(-limitX, Math.min(limitX, x)), Math.max(-limitY, Math.min(limitY, y))];
   }, [fit, width, height, imageWidth, imageHeight]);
 
