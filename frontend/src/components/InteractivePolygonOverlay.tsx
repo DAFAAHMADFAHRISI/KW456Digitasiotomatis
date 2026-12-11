@@ -34,6 +34,7 @@ interface InteractivePolygonOverlayProps {
   initialPoints: ImagePoint[];
   onChangePoints: (nextPoints: ImagePoint[]) => void;
   onAddPolygon: (pts: ImagePoint[]) => AddResult;
+  autoTolerance: number;
   onDeletePolygon: () => void;
   officialAreaM2: number | null;
   metersPerPixel: number | null;
@@ -102,7 +103,7 @@ const OtherParcels = memo(function OtherParcels({ candidates, activeId, unit }: 
 
 export function InteractivePolygonOverlay({
   imageUrl, overlayImageUrl, imageWidth, imageHeight, candidates, activeId, onSelectActiveId,
-  points, initialPoints, onChangePoints, onAddPolygon, onDeletePolygon, officialAreaM2, metersPerPixel, onNextStep, onExport,
+  points, initialPoints, onChangePoints, onAddPolygon, autoTolerance, onDeletePolygon, officialAreaM2, metersPerPixel, onNextStep, onExport,
 }: InteractivePolygonOverlayProps) {
   const camera = useDigitizingViewport(imageWidth, imageHeight);
   const { viewportRef, zoomAt } = camera;
@@ -339,7 +340,7 @@ export function InteractivePolygonOverlay({
     try {
       const { detectParcelFromClick } = await import("../utils/clientVision");
       if (pickRequest.current !== request) return;
-      const result = await detectParcelFromClick(imageUrl, pt[0], pt[1]);
+      const result = await detectParcelFromClick(imageUrl, pt[0], pt[1], autoTolerance);
       if (pickRequest.current !== request) return;
       if (onAddPolygon(result) === "duplicate") setError("Bidang ini sudah ditambahkan. Klik bidang lain untuk melanjutkan.");
       else setSavedMsg("Bidang ditambahkan · klik bidang berikutnya");

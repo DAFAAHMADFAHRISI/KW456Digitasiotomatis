@@ -36,7 +36,8 @@ export const apiClient = {
 
   uploadAndDetect: async (
     file: File,
-    metersPerPixel: number
+    metersPerPixel: number,
+    tolerance: number
   ): Promise<UploadDigitizeResponse> => {
     if (isLocalBackend()) {
       try {
@@ -67,36 +68,7 @@ export const apiClient = {
 
     // Browser-side processing for Netlify / static hosting
     const { detectImageInBrowser } = await import("../utils/clientVision");
-    const browserRes = await detectImageInBrowser(file, metersPerPixel);
-    let objs = browserRes.detected_objects.slice(0, 5);
-    if (objs.length === 0) {
-      const w = browserRes.image_width;
-      const h = browserRes.image_height;
-      const pts: [number, number][] = [
-        [Math.round(w * 0.25), Math.round(h * 0.25)],
-        [Math.round(w * 0.75), Math.round(h * 0.25)],
-        [Math.round(w * 0.75), Math.round(h * 0.75)],
-        [Math.round(w * 0.25), Math.round(h * 0.75)],
-      ];
-      objs = [
-        {
-          id: 1,
-          index: 1,
-          object_type: "land_parcel",
-          confidence_score: 0.5,
-          pixel_points: pts,
-          pixel_area: Math.round(w * h * 0.25),
-          area_sqm: 0,
-          perimeter_m: 0,
-          geojson: { type: "Polygon", coordinates: [[]] },
-          validation_status: "ready",
-        },
-      ];
-    }
-    return {
-      ...browserRes,
-      detected_objects: objs,
-    };
+    return detectImageInBrowser(file, metersPerPixel, tolerance);
   },
 
   exportData: async (payload: BatchExportPayload): Promise<ExportResponse> => {

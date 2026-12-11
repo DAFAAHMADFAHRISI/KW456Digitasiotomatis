@@ -3,6 +3,7 @@ import { apiClient } from "./api/client";
 import { DigitizationPreview } from "./components/DigitizationPreview";
 import { InteractivePolygonOverlay } from "./components/InteractivePolygonOverlay";
 import { computePixelArea, isDuplicateParcel, isPolygonValid, openRing, type ImagePoint } from "./utils/digitizingGeometry";
+import { AUTO_TOLERANCE } from "./utils/autoParcelGeometry";
 import type {
   DetectedObjectItem,
   ExportFormat,
@@ -65,6 +66,7 @@ export function App() {
 
   // Upload & candidates
   const [uploading, setUploading] = useState(false);
+  const [autoTolerance, setAutoTolerance] = useState<number>(AUTO_TOLERANCE.initial);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadResult, setUploadResult] = useState<UploadDigitizeResponse | null>(null);
   const [candidates, setCandidates] = useState<DetectedObjectItem[]>([]);
@@ -152,8 +154,10 @@ export function App() {
 
     setUploading(true);
     setUploadError(null);
+    // Selecting the same file again should rerun with the new tolerance.
+    e.target.value = "";
     try {
-      const res = await apiClient.uploadAndDetect(file, DEFAULT_SCALE_M_PER_PX);
+      const res = await apiClient.uploadAndDetect(file, DEFAULT_SCALE_M_PER_PX, autoTolerance);
       setUploadResult(res);
       setLastExport(null);
       setExportError(null);
@@ -339,6 +343,15 @@ export function App() {
             </p>
 
             <div className="card">
+              <label className="control-group">
+                <span className="slider-header">
+                  <span className="control-label">Toleransi penyederhanaan otomatis</span>
+                  <span className="slider-val">{autoTolerance}%</span>
+                </span>
+                <input type="range" min={AUTO_TOLERANCE.min} max={AUTO_TOLERANCE.max} value={autoTolerance}
+                  disabled={uploading} onChange={(e) => setAutoTolerance(Number(e.target.value))} className="brand-slider" />
+                <small>Lebih tinggi: lebih sedikit vertex. Berlaku untuk Pilih Bidang dan unggah yang diproses di browser; tidak mengubah edit yang sudah ada.</small>
+              </label>
               <div className="upload-zone">
                 <label className="upload-label">
                   <input
@@ -362,6 +375,7 @@ export function App() {
 
             {uploadResult && (
               <div className="card" style={{ marginTop: 18 }}>
+                {candidates.length === 0 && <p className="muted-text">Tidak ada batas tertutup yang terdeteksi. Gunakan Pilih Bidang atau Klik Titik Manual.</p>}
                 <InteractivePolygonOverlay
                   key={uploadResult.original_image_url}
                   imageUrl={uploadResult.original_image_url}
@@ -375,6 +389,7 @@ export function App() {
                   initialPoints={activeCandidate ? initialPointsMap[activeCandidate.id] ?? activeCandidate.pixel_points : EMPTY_POINTS}
                   onChangePoints={handleUpdateActivePoints}
                   onAddPolygon={handleAddPickedPolygon}
+                  autoTolerance={autoTolerance}
                   onDeletePolygon={handleDeleteActivePolygon}
                   officialAreaM2={savedArea ?? null}
                   metersPerPixel={calibratedScale}
