@@ -74,7 +74,10 @@ export function* projectParcels(payload: BatchExportPayload): Generator<Projecte
     }
     ring.push(ring[0]);
     const attrs = Object.fromEntries(Object.entries(parcel.attributes).map(([key, value]) => [key, value.trim()]).filter(([, value]) => value));
-    yield { ring, properties: { ...attrs, id, parcel_id, crs, luas_m2: Math.round((official_area_m2 ?? area) * 100) / 100 } };
+    yield { ring, properties: {
+      ...attrs, id, parcel_id, crs, luas_m2: Math.round(area * 100) / 100,
+      ...(official_area_m2 === undefined ? {} : { luas_resmi_m2: Math.round(official_area_m2 * 100) / 100 }),
+    } };
   }
 }
 
@@ -156,12 +159,12 @@ function buildDbf(parcels: ProjectedParcel[]) {
   const format = (value: string | number, decimals: number) => typeof value === "number" ? value.toFixed(decimals) : value;
   for (const { properties } of parcels) {
     for (const [name, value] of Object.entries(properties)) {
-      const decimals = name === "luas_m2" ? 2 : 0;
+      const decimals = name === "luas_m2" || name === "luas_resmi_m2" ? 2 : 0;
       const len = encoder.encode(format(value, decimals)).length;
       if (len > 254) throw new Error(`${properties.id}: atribut ${name} melebihi batas Shapefile (254 byte). Gunakan GeoJSON atau GeoPackage.`);
       const field = fields.get(name);
       if (field) field.len = Math.max(field.len, len);
-      else fields.set(name, { name: name.slice(0, 10), len: Math.max(1, len), decimals, numeric: typeof value === "number" });
+      else fields.set(name, { name: name === "luas_resmi_m2" ? "resmi_m2" : name.slice(0, 10), len: Math.max(1, len), decimals, numeric: typeof value === "number" });
     }
   }
   const header = 33 + 32 * fields.size;

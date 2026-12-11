@@ -11,7 +11,7 @@ export const DIGITIZING = {
   strokePx: 1.1,
   selectedStrokePx: 1.5,
   snapMarkerPx: 7,
-  clickSlopPx: 3,
+  clickSlopPx: 5,
   minZoom: 1,
   maxZoom: 8,
   zoomStep: 1.25,
@@ -93,27 +93,35 @@ export function nearestVertex(points: ImagePoint[], target: ImagePoint, distance
   return index;
 }
 
-export function closestEdge(points: ImagePoint[], [x, y]: ImagePoint) {
+export function projectPointToSegment([x, y]: ImagePoint, a: ImagePoint, b: ImagePoint) {
+  const [ax, ay] = a;
+  const dx = b[0] - ax;
+  const dy = b[1] - ay;
+  const lengthSquared = dx * dx + dy * dy;
+  if (!lengthSquared) return null;
+  const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / lengthSquared));
+  const point: ImagePoint = t === 0 ? a : t === 1 ? b : [ax + t * dx, ay + t * dy];
+  return { point, distance: Math.hypot(x - point[0], y - point[1]) };
+}
+
+export function closestEdge(points: ImagePoint[], target: ImagePoint) {
   let best: { index: number; point: ImagePoint; distance: number } | null = null;
   for (let i = 0; i < points.length; i++) {
-    const [ax, ay] = points[i];
-    const [bx, by] = points[(i + 1) % points.length];
-    const dx = bx - ax;
-    const dy = by - ay;
-    const lengthSquared = dx * dx + dy * dy;
-    if (!lengthSquared) continue;
-    const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / lengthSquared));
-    const point: ImagePoint = [ax + t * dx, ay + t * dy];
-    const distance = Math.hypot(x - point[0], y - point[1]);
-    if (!best || distance < best.distance) best = { index: i + 1, point, distance };
+    const hit = projectPointToSegment(target, points[i], points[(i + 1) % points.length]);
+    if (hit && (!best || hit.distance < best.distance)) best = { ...hit, index: i + 1 };
   }
   return best;
 }
 
-function bounds(points: ImagePoint[]) {
-  return points.reduce(([minX, minY, maxX, maxY], [x, y]) => [
-    Math.min(minX, x), Math.min(minY, y), Math.max(maxX, x), Math.max(maxY, y),
-  ], [Infinity, Infinity, -Infinity, -Infinity]);
+export function bounds(points: ImagePoint[]): [number, number, number, number] {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const [x, y] of points) {
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+  }
+  return [minX, minY, maxX, maxY];
 }
 
 export function polygonLabelPoint(points: ImagePoint[]): ImagePoint | null {

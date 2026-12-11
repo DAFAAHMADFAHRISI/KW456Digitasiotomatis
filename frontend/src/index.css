@@ -901,17 +901,47 @@ body {
   cursor: pointer;
 }
 
+.area-lock-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.area-lock-status { white-space: nowrap; }
+
+.area-lock-warning {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid #fcd34d;
+  border-radius: 8px;
+  background: #fffbeb;
+  color: #78350f;
+}
+
+.area-lock-preview { margin-top: 12px; }
+.area-lock-preview figure { margin: 0; }
+.area-lock-preview svg {
+  display: block;
+  width: 100%;
+  max-height: 52vh;
+  margin-top: 8px;
+  background: #f8fafc;
+}
+.area-preview-before, .area-preview-after {
+  fill: none;
+  stroke: #334155;
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
+}
+.area-preview-before { stroke-dasharray: 6 4; paint-order: stroke; }
+.area-preview-after { stroke: #003c77; fill: #003c7726; }
+
 .editor-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 290px;
   gap: 16px;
   align-items: start;
-}
-
-.editor-dual-canvas {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
 }
 
 .canvas-panel-label {
@@ -970,9 +1000,6 @@ body {
 .editor-parcel-label {
   font-weight: 700;
 }
-
-.mode-view .editor-parcel { cursor: pointer; }
-.mode-move .editor-parcel { cursor: inherit; }
 
 .parcel-attributes-picker {
   max-width: 240px;

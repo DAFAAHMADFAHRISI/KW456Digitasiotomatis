@@ -36,8 +36,7 @@ export const apiClient = {
 
   uploadAndDetect: async (
     file: File,
-    metersPerPixel: number,
-    tolerance: number
+    metersPerPixel: number
   ): Promise<UploadDigitizeResponse> => {
     if (isLocalBackend()) {
       try {
@@ -68,7 +67,7 @@ export const apiClient = {
 
     // Browser-side processing for Netlify / static hosting
     const { detectImageInBrowser } = await import("../utils/clientVision");
-    return detectImageInBrowser(file, metersPerPixel, tolerance);
+    return detectImageInBrowser(file, metersPerPixel);
   },
 
   exportData: async (payload: BatchExportPayload): Promise<ExportResponse> => {

@@ -5,20 +5,23 @@ import {
   canAppendVertex, closestEdge, computePixelArea, DIGITIZING as UI,
   isPolygonValid, nearestVertex, polygonLabelPoint, samePoint, type ImagePoint,
 } from "../utils/digitizingGeometry";
+import { createSnapGeometryCheck, createSnapIndex, snapEdge, snapPoint, type SnapIndicator } from "../utils/polygonSnapping";
 import {
   computeAreaDiff, computeEdgeLengthsM, convertPixelAreaToM2, formatAreaM2, formatMeter,
   formatPercentId, formatScaleMPerPx, formatSignedDiffM2,
 } from "../utils/geospatialCalc";
 
 
-type EditMode = "move" | "add" | "delete" | "pick" | "draw" | "view";
+type EditMode = "move" | "add" | "delete" | "pick" | "draw";
 type AddResult = "added" | "duplicate";
 type History = { undo: ImagePoint[][]; redo: ImagePoint[][] };
 type PointerSample = { client: ImagePoint; noSnap: boolean };
+type GeometryDrag = { index: number; origin: ImagePoint; keepsTopology: (next: ImagePoint[]) => boolean };
 type Gesture = { id: number; start: ImagePoint; moved: boolean } & (
-  | { kind: "vertex"; index: number; offset: ImagePoint; snap?: { target: ImagePoint; valid: boolean } }
+  | (GeometryDrag & { kind: "vertex" })
+  | (GeometryDrag & { kind: "edge"; insertOnClick: boolean })
   | { kind: "pan"; offset: ImagePoint; selectId?: number }
-  | { kind: "click"; mode: EditMode; midpoint?: number }
+  | { kind: "click"; mode: EditMode; offset: ImagePoint; selectId?: number }
 );
         
 interface InteractivePolygonOverlayProps {
@@ -32,9 +35,9 @@ interface InteractivePolygonOverlayProps {
 
   points: ImagePoint[];
   initialPoints: ImagePoint[];
-  onChangePoints: (nextPoints: ImagePoint[]) => void;
+  onChangePoints: (nextPoints: ImagePoint[]) => string | null;
   onAddPolygon: (pts: ImagePoint[]) => AddResult;
-  autoTolerance: number;
+  areaLocked: boolean;
   onDeletePolygon: () => void;
   officialAreaM2: number | null;
   metersPerPixel: number | null;
@@ -49,15 +52,17 @@ const PALETTES = [
   { stroke: "#c2410c", fill: "rgba(194, 65, 12, 0.14)" },
 ];
 const EMPTY_HISTORY: History = { undo: [], redo: [] };
+const DELETE_CURSOR = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" stroke="white" stroke-width="6" stroke-linecap="round"/><path d="M6 6l12 12M18 6L6 18" stroke="#dc2626" stroke-width="3" stroke-linecap="round"/></svg>')}") 12 12, crosshair`;
 const pointList = (points: ImagePoint[]) => points.map(([x, y]) => `${x},${y}`).join(" ");
 
-function Vertex({ point: [x, y], unit, color, label, hovered, selected }: {
-  point: ImagePoint; unit: number; color: string; label: string; hovered?: boolean; selected?: boolean;
+function Vertex({ point: [x, y], unit, color, label, hovered, selected, deleting }: {
+  point: ImagePoint; unit: number; color: string; label: string; hovered?: boolean; selected?: boolean; deleting?: boolean;
 }) {
   return (
     <g pointerEvents="none" className="editor-vertex">
-      <circle cx={x} cy={y} r={UI.vertexPx * unit} fill={selected ? "#ffb800" : hovered ? "#dbeafe" : color}
-        stroke={selected || hovered ? color : "#fff"} strokeWidth={selected || hovered ? 1.5 : 1}
+      <circle cx={x} cy={y} r={(UI.vertexPx + (deleting ? 2 : 0)) * unit}
+        fill={deleting ? "#dc2626" : selected ? "#ffb800" : hovered ? "#dbeafe" : color}
+        stroke={deleting ? "#fff" : selected || hovered ? color : "#fff"} strokeWidth={deleting ? 2 : selected || hovered ? 1.5 : 1}
         vectorEffect="non-scaling-stroke" />
       <text x={x + 6 * unit} y={y - 6 * unit} fontSize={10 * unit}
         fill={color} stroke="#fff" strokeWidth={2} vectorEffect="non-scaling-stroke" paintOrder="stroke">
@@ -103,7 +108,7 @@ const OtherParcels = memo(function OtherParcels({ candidates, activeId, unit }: 
 
 export function InteractivePolygonOverlay({
   imageUrl, overlayImageUrl, imageWidth, imageHeight, candidates, activeId, onSelectActiveId,
-  points, initialPoints, onChangePoints, onAddPolygon, autoTolerance, onDeletePolygon, officialAreaM2, metersPerPixel, onNextStep, onExport,
+  points, initialPoints, onChangePoints, onAddPolygon, areaLocked, onDeletePolygon, officialAreaM2, metersPerPixel, onNextStep, onExport,
 }: InteractivePolygonOverlayProps) {
   const camera = useDigitizingViewport(imageWidth, imageHeight);
   const { viewportRef, zoomAt } = camera;
@@ -116,10 +121,11 @@ export function InteractivePolygonOverlay({
   const [histories, setHistories] = useState<Record<number, History>>({});
   const [hover, setHover] = useState(-1);
   const [selectedVertex, setSelectedVertex] = useState(-1);
-  const [preview, setPreview] = useState<{ index: number; point: ImagePoint } | null>(null);
-  const [snap, setSnap] = useState<ImagePoint | null>(null);
+  const [preview, setPreview] = useState<ImagePoint[] | null>(null);
+  const [snap, setSnap] = useState<SnapIndicator | null>(null);
+  const [hoverEdge, setHoverEdge] = useState(false);
   const [spaceHeld, setSpaceHeld] = useState(false);
-  const [interaction, setInteraction] = useState<"pan" | "vertex" | null>(null);
+  const [interaction, setInteraction] = useState<"pan" | "vertex" | "edge" | null>(null);
   const [brightness, setBrightness] = useState(100);
   const [contrast, setContrast] = useState(100);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -133,11 +139,10 @@ export function InteractivePolygonOverlay({
   const frame = useRef(0);
   const space = useRef(false);
   const history = activeId === null ? EMPTY_HISTORY : histories[activeId] ?? EMPTY_HISTORY;
-  const snapTargets = useMemo(() => candidates.flatMap((c) =>
-    c.id === activeId && (editMode !== "draw" || redraw) ? [] : c.pixel_points), [candidates, activeId, editMode, redraw]);
+  const snapIndex = useMemo(() => createSnapIndex(candidates), [candidates]);
   const valid = useMemo(() => isPolygonValid(editMode === "draw" ? draft : points), [editMode, draft, points]);
-  const displayPoints = useMemo(() => editMode === "draw" ? draft : preview
-    ? points.map((p, i) => i === preview.index ? preview.point : p) : points, [editMode, draft, preview, points]);
+  const displayPoints = editMode === "draw" ? draft : preview ?? points;
+  const deletionValidity = useRef(new Map<number, boolean>());
   const activeLabelPoint = useMemo(() => editMode !== "draw" && showFinalPolygon ? polygonLabelPoint(displayPoints) : null,
     [editMode, showFinalPolygon, displayPoints]);
   const displayPixelArea = useMemo(() => computePixelArea(displayPoints), [displayPoints]);
@@ -162,7 +167,13 @@ export function InteractivePolygonOverlay({
     setSelectedVertex(-1);
     setSnap(null);
   }, [activeId]);
-    
+
+  useEffect(() => {
+    deletionValidity.current.clear();
+    setHover(-1);
+    setHoverEdge(false);
+  }, [points, showFinalPolygon, tolerancePx]);
+
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
@@ -172,6 +183,7 @@ export function InteractivePolygonOverlay({
       const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1);
       setSnap(null);
       setHover(-1);
+      setHoverEdge(false);
       zoomAt(Math.exp(-Math.max(-180, Math.min(180, delta)) * 0.0025), [e.clientX, e.clientY]);
     }
     viewport.addEventListener("wheel", wheel, { passive: false });
@@ -192,6 +204,7 @@ export function InteractivePolygonOverlay({
     setSnap(null);
     setInteraction(null);
     setHover(-1);
+    setHoverEdge(false);
   }
 
   function setMode(mode: EditMode, replace = false) {
@@ -204,7 +217,7 @@ export function InteractivePolygonOverlay({
     setDraftRedo([]);
     setSelectedVertex(-1);
     setRedraw(replace);
-    if (mode !== "view") setShowFinalPolygon(true);
+    setShowFinalPolygon(true);
     setEditMode(mode);
   }
 
@@ -261,8 +274,9 @@ export function InteractivePolygonOverlay({
       setError("Perubahan dibatalkan: poligon berpotongan, bertumpuk, atau luasnya terlalu kecil.");
       return false;
     }
+    const rejection = onChangePoints(next);
+    if (rejection) { setError(rejection); setSavedMsg(null); return false; }
     setHistories((all) => ({ ...all, [activeId]: { undo: [...history.undo.slice(1 - UI.historyLimit), points], redo: [] } }));
-    onChangePoints(next);
     setSavedMsg(null);
     setError(null);
     return true;
@@ -280,8 +294,9 @@ export function InteractivePolygonOverlay({
     } else if (activeId !== null && history[direction].length) {
       const source = history[direction];
       const other = direction === "undo" ? "redo" : "undo";
+      const rejection = onChangePoints(source[source.length - 1]);
+      if (rejection) { setError(rejection); setSavedMsg(null); return; }
       setHistories((all) => ({ ...all, [activeId]: { [direction]: source.slice(0, -1), [other]: [...history[other], points] } as History }));
-      onChangePoints(source[source.length - 1]);
       setSelectedVertex(-1);
     }
     setError(null);
@@ -294,35 +309,58 @@ export function InteractivePolygonOverlay({
   const sample = (e: PointerEvent<HTMLDivElement>): PointerSample => ({ client: [e.clientX, e.clientY], noSnap: e.altKey });
   const vertexAt = (pt: ImagePoint) => showFinalPolygon ? nearestVertex(points, pt, tolerancePx * unit) : -1;
 
-  function snapTarget(pt: ImagePoint, noSnap: boolean) {
-    if (!snapEnabled || noSnap) return null;
-    return snapTargets[nearestVertex(snapTargets, pt, UI.snapPx * unit)] ?? null;
+  function snapTarget(pt: ImagePoint, noSnap: boolean, excludeId: number | null, accept: (point: ImagePoint) => boolean) {
+    return snapEnabled && !noSnap ? snapPoint(snapIndex, pt, UI.snapPx * unit, excludeId, (p) => inImage(p) && accept(p)) : null;
   }
 
   function drawPoint(pt: ImagePoint, noSnap: boolean) {
-    const target = snapTarget(pt, noSnap);
-    return target && canAppendVertex(draft, target) ? target : null;
+    return snapTarget(pt, noSnap, redraw ? activeId : null, (p) => canAppendVertex(draft, p));
   }
 
-  function movePoint(g: Extract<Gesture, { kind: "vertex" }>, input: PointerSample) {
+  function moveGeometry(g: Gesture & GeometryDrag, input: PointerSample) {
     const image = camera.toImage(input.client);
     if (!image) return null;
-    const raw = clampImage([image[0] + g.offset[0], image[1] + g.offset[1]]);
-    const target = snapTarget(raw, input.noSnap);
-    if (target && g.snap?.target !== target) {
-      g.snap = { target, valid: isPolygonValid(points.map((p, i) => i === g.index ? target : p)) };
-    }
-    const snapped = target && g.snap?.valid ? target : null;
-    return { point: snapped ?? raw, snapped };
+    const dx = image[0] - g.origin[0], dy = image[1] - g.origin[1];
+    const a = points[g.index];
+    const bIndex = (g.index + 1) % points.length;
+    const b = points[bIndex];
+    const rawA = g.kind === "vertex" ? clampImage([a[0] + dx, a[1] + dy]) : [
+      a[0] + Math.max(-Math.min(a[0], b[0]), Math.min(imageWidth - Math.max(a[0], b[0]), dx)),
+      a[1] + Math.max(-Math.min(a[1], b[1]), Math.min(imageHeight - Math.max(a[1], b[1]), dy)),
+    ] as ImagePoint;
+    const rawB: ImagePoint = [b[0] + (rawA[0] - a[0]), b[1] + (rawA[1] - a[1])];
+    const replace = ([first, second]: ImagePoint[]) => points.map((p, i) => i === g.index ? first : i === bIndex && second ? second : p);
+    const accept = (endpoints: ImagePoint[]) => {
+      if (!endpoints.every(inImage)) return false;
+      const next = replace(endpoints);
+      return isPolygonValid(next) && g.keepsTopology(next);
+    };
+    const snapped = g.kind === "vertex" ? snapTarget(rawA, input.noSnap, activeId, (p) => accept([p]))
+      : snapEnabled && !input.noSnap ? snapEdge(snapIndex, [rawA, rawB], UI.snapPx * unit, activeId, accept) : null;
+    return { next: replace(snapped?.points ?? (g.kind === "vertex" ? [rawA] : [rawA, rawB])), snapped };
   }
 
-  function insertPoint(pt: ImagePoint, noSnap: boolean) {
-    const target = snapTarget(pt, noSnap);
-    const edge = closestEdge(points, target ?? pt);
+  function insertPoint(pt: ImagePoint, noSnap: boolean, index?: number) {
+    const edge = index === undefined ? closestEdge(points, pt) : { index, point: pt, distance: 0 };
     if (!edge || edge.distance > tolerancePx * unit) return null;
-    const next = [...points];
-    next.splice(edge.index, 0, target ?? edge.point);
-    return { next, target };
+    const replace = (point: ImagePoint) => {
+      const next = [...points];
+      next.splice(edge.index, 0, point);
+      return next;
+    };
+    let keepsTopology: ReturnType<typeof createSnapGeometryCheck> | undefined;
+    const target = snapTarget(pt, noSnap, activeId, (p) => {
+      const next = replace(p);
+      return isPolygonValid(next) && (keepsTopology ??= createSnapGeometryCheck(snapIndex, points, activeId))(next);
+    });
+    return { next: replace(target?.points[0] ?? edge.point), target };
+  }
+
+  function canRemoveVertex(index: number) {
+    if (index < 0 || points.length <= 3) return false;
+    const cache = deletionValidity.current;
+    if (!cache.has(index)) cache.set(index, isPolygonValid(points.filter((_, i) => i !== index)));
+    return cache.get(index) ?? false;
   }
 
   function removeVertex(index: number) {
@@ -340,7 +378,7 @@ export function InteractivePolygonOverlay({
     try {
       const { detectParcelFromClick } = await import("../utils/clientVision");
       if (pickRequest.current !== request) return;
-      const result = await detectParcelFromClick(imageUrl, pt[0], pt[1], autoTolerance);
+      const result = await detectParcelFromClick(imageUrl, pt[0], pt[1], candidates.map((parcel) => parcel.pixel_points));
       if (pickRequest.current !== request) return;
       if (onAddPolygon(result) === "duplicate") setError("Bidang ini sudah ditambahkan. Klik bidang lain untuk melanjutkan.");
       else setSavedMsg("Bidang ditambahkan · klik bidang berikutnya");
@@ -380,18 +418,23 @@ export function InteractivePolygonOverlay({
     const midpoint = target.closest("[data-midpoint]")?.getAttribute("data-midpoint");
     const parcelId = target.closest("[data-parcel]")?.getAttribute("data-parcel");
     const index = vertexAt(position);
-    if (e.button === 1 || space.current || editMode === "view" || (!inImage(position) && index < 0)) {
-      gesture.current = { ...base, kind: "pan", offset: camera.offset,
-        selectId: editMode === "view" && e.button === 0 && !space.current && parcelId != null ? Number(parcelId) : undefined };
-    } else if (editMode === "move" && index >= 0) {
+    const edge = target.closest("[data-edge]")?.getAttribute("data-edge");
+    if (e.button === 1 || space.current || (!inImage(position) && index < 0 && edge == null)) {
+      gesture.current = { ...base, kind: "pan", offset: camera.offset };
+    } else if (editMode === "move" && (index >= 0 || edge != null || midpoint != null)) {
       setSelectedVertex(index);
-      gesture.current = { ...base, kind: "vertex", index, offset: [points[index][0] - position[0], points[index][1] - position[1]] };
-    } else if (editMode === "move" && midpoint == null) {
+      const drag = { ...base, origin: position, keepsTopology: createSnapGeometryCheck(snapIndex, points, activeId) };
+      gesture.current = index >= 0 ? { ...drag, kind: "vertex", index }
+        : { ...drag, kind: "edge", index: Number(midpoint ?? edge), insertOnClick: midpoint != null };
+    } else if (editMode === "move") {
       gesture.current = { ...base, kind: "pan", offset: camera.offset, selectId: parcelId != null ? Number(parcelId) : undefined };
     } else {
-      gesture.current = { ...base, kind: "click", mode: editMode, midpoint: midpoint != null ? Number(midpoint) : undefined };
+      gesture.current = { ...base, kind: "click", mode: editMode, offset: camera.offset,
+        selectId: editMode === "pick" && parcelId != null ? Number(parcelId) : undefined };
     }
-    setInteraction(gesture.current.kind === "click" ? null : gesture.current.kind);
+    cancelAnimationFrame(frame.current);
+    // Keep the mode cursor until the screen-space drag threshold is crossed.
+    setInteraction(null);
     if (gesture.current.kind === "pan") { setSnap(null); setHover(-1); }
     e.preventDefault();
     e.currentTarget.focus({ preventScroll: true });
@@ -402,7 +445,7 @@ export function InteractivePolygonOverlay({
     if (Math.hypot(client[0] - g.start[0], client[1] - g.start[1]) >= UI.clickSlopPx) g.moved = true;
   }
 
-  function pan(g: Extract<Gesture, { kind: "pan" }>, client: ImagePoint) {
+  function pan(g: Extract<Gesture, { kind: "pan" | "click" }>, client: ImagePoint) {
     camera.panTo([g.offset[0] + client[0] - g.start[0], g.offset[1] + client[1] - g.start[1]]);
   }
 
@@ -410,24 +453,33 @@ export function InteractivePolygonOverlay({
     const g = gesture.current;
     if (g && g.id !== e.pointerId) return;
     const input = sample(e);
+    const overEdge = !!(e.target as Element).closest("[data-edge]");
     if (g) trackGesture(g, input.client);
     cancelAnimationFrame(frame.current);
     frame.current = requestAnimationFrame(() => {
       if (g) {
         if (gesture.current !== g || !g.moved) return;
-        if (g.kind === "pan") pan(g, input.client);
-        if (g.kind === "vertex") {
-          const move = movePoint(g, input);
-          if (move) { setPreview({ index: g.index, point: move.point }); setSnap(move.snapped); }
+        if (g.kind === "pan" || g.kind === "click") {
+          setInteraction("pan");
+          setSnap(null);
+          setHover(-1);
+          setHoverEdge(false);
+          pan(g, input.client);
+        }
+        if (g.kind === "vertex" || g.kind === "edge") {
+          setInteraction(g.kind);
+          const move = moveGeometry(g, input);
+          if (move) { setPreview(move.next); setSnap(move.snapped); }
         }
         return;
       }
       const pt = camera.toImage(input.client);
       if (!pt || space.current) return;
-      setHover(editMode === "move" || editMode === "delete" ? vertexAt(pt) : -1);
+      const index = vertexAt(pt);
+      setHover(editMode === "move" || (editMode === "delete" && canRemoveVertex(index)) ? index : -1);
+      setHoverEdge(editMode === "move" && index < 0 && overEdge);
       const insertion = inImage(pt) && editMode === "add" && showFinalPolygon ? insertPoint(pt, input.noSnap) : null;
-      setSnap(!inImage(pt) ? null : editMode === "draw" ? drawPoint(pt, input.noSnap)
-        : insertion?.target && isPolygonValid(insertion.next) ? insertion.target : null);
+      setSnap(!inImage(pt) ? null : editMode === "draw" ? drawPoint(pt, input.noSnap) : insertion?.target ?? null);
     });
   }
 
@@ -442,21 +494,39 @@ export function InteractivePolygonOverlay({
       else if (g.selectId !== undefined) { setError(null); setSavedMsg(null); onSelectActiveId(g.selectId); }
       return;
     }
-    if (g.kind === "vertex") {
-      const move = g.moved ? movePoint(g, input) : null;
-      if (move) commit(points.map((p, i) => i === g.index ? move.point : p));
+    if (g.kind === "vertex" || g.kind === "edge") {
+      const move = g.moved ? moveGeometry(g, input) : null;
+      if (move) {
+        if (snapEnabled && !input.noSnap && !move.snapped && isPolygonValid(move.next) && !g.keepsTopology(move.next)) {
+          setError("Perubahan dibatalkan karena membuka batas bersama atau menambah tumpang tindih. Tahan Alt untuk mengedit tanpa snapping.");
+        } else commit(move.next);
+      } else if (g.kind === "edge" && g.insertOnClick && !g.moved && !space.current) {
+        const [a, b] = [points[g.index], points[(g.index + 1) % points.length]];
+        const mid: ImagePoint = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+        const entry = insertPoint(mid, input.noSnap, g.index + 1);
+        if (entry) commit(entry.next);
+      }
       return;
     }
-    if (g.moved || space.current) return;
+    if (g.moved) { pan(g, input.client); return; }
+    if (space.current) return;
     const pt = camera.toImage(input.client);
     if (!pt) return;
     if (g.mode === "delete") {
       const index = vertexAt(pt);
       if (index >= 0) removeVertex(index);
     } else if (inImage(pt)) {
-      if (g.mode === "pick") void pickParcel(pt);
+      if (g.mode === "pick") {
+        if (g.selectId !== undefined) {
+          pickRequest.current = null;
+          setPicking(false);
+          setError(null);
+          setSavedMsg(null);
+          onSelectActiveId(g.selectId);
+        } else void pickParcel(pt);
+      }
       if (g.mode === "draw") {
-        const point = drawPoint(pt, input.noSnap) ?? pt;
+        const point = drawPoint(pt, input.noSnap)?.points[0] ?? pt;
         if (!canAppendVertex(draft, point)) { setError("Titik ini membuat garis menumpuk atau berpotongan."); return; }
         setDraft([...draft, point]);
         setDraftRedo([]);
@@ -467,15 +537,6 @@ export function InteractivePolygonOverlay({
         if (entry) commit(entry.next);
         else setError("Klik lebih dekat ke sisi poligon untuk menambah vertex.");
       }
-      if (g.mode === "move" && g.midpoint !== undefined) {
-        const i = g.midpoint;
-        const a = points[i];
-        const b = points[(i + 1) % points.length];
-        const mid: ImagePoint = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-        const next = [...points];
-        next.splice(i + 1, 0, snapTarget(mid, input.noSnap) ?? mid);
-        commit(next);
-      }
     }
   }
 
@@ -483,15 +544,14 @@ export function InteractivePolygonOverlay({
     transform: `translate3d(${camera.x}px, ${camera.y}px, 0)` };
   const filter = `brightness(${brightness}%) contrast(${contrast}%)`;
   const hints: Record<EditMode, string> = {
-    move: "Geser vertex, klik (+) untuk menambah sudut, atau klik kanan pada vertex untuk menghapusnya.",
+    move: "Seret vertex atau sisi poligon aktif untuk menyambungkannya ke bidang lain. Klik (+) untuk menambah vertex, atau klik kanan pada vertex untuk menghapusnya.",
     add: "Klik dekat sisi poligon untuk menambah vertex.",
-    delete: "Klik vertex yang ingin dihapus.",
-    view: "Geser gambar dengan drag. Klik poligon untuk memilihnya.",
+    delete: "Klik vertex yang disorot merah untuk menghapusnya. Poligon harus tetap memiliki minimal tiga vertex.",
     draw: `Klik sudut bidang (${draft.length} titik), lalu pilih Selesai Gambar.`,
-    pick: picking ? "Mendeteksi bidang…" : "Klik di dalam bidang untuk menambahkannya, lalu klik bidang berikutnya.",
+    pick: picking ? "Mendeteksi bidang…" : "Klik bidang yang terlihat untuk memilihnya, atau klik area yang belum ditandai untuk mendeteksi bidang baru.",
   };
-  const cursor = interaction ? "grabbing" : spaceHeld ? "grab" : hover >= 0 && editMode === "move" ? "move"
-    : (editMode === "move" || editMode === "view") ? "grab" : editMode === "delete" ? "not-allowed" : "crosshair";
+  const cursor = interaction ? "grabbing" : spaceHeld ? "grab" : editMode === "move" ? (hover >= 0 || hoverEdge ? "move" : "grab")
+    : editMode === "delete" ? DELETE_CURSOR : "crosshair";
 
   return (
     <div className="editor-page">
@@ -535,7 +595,7 @@ export function InteractivePolygonOverlay({
           </div>
           <ul className="overlay-shortcuts" aria-label="Pintasan editor">
             <li>Scroll untuk zoom</li>
-            <li><kbd>Space</kbd> + seret atau tombol tengah untuk menggeser gambar</li>
+            <li>Seret gambar di semua mode; gunakan <kbd>Space</kbd> + seret atau tombol tengah untuk selalu menggeser gambar</li>
             <li><kbd>Alt</kbd> lewati snapping</li>
             <li><kbd>Esc</kbd> batalkan mode</li>
           </ul>
@@ -544,16 +604,7 @@ export function InteractivePolygonOverlay({
       {error && <div className="error-banner" role="alert">{error}</div>}
 
       <div className="editor-layout">
-        <div className="editor-dual-canvas" style={{ "--image-ratio": `${imageWidth} / ${imageHeight}` } as CSSProperties}>
-          <div className="editor-canvas-card">
-            <div className="canvas-panel-label">Gambar Asli (Belum Didigitasi)</div>
-            <div className="svg-viewport">
-              <div className="svg-stage" style={stageStyle}>
-                <img src={imageUrl} alt="Gambar Asli Belum Didigitasi" className="stage-img" draggable={false} style={{ filter }} />
-              </div>
-            </div>
-          </div>
-          <div className="editor-canvas-card">
+          <div className="editor-canvas-card" style={{ "--image-ratio": `${imageWidth} / ${imageHeight}` } as CSSProperties}>
             <div className="canvas-panel-label">Hasil Deteksi &amp; Editor Poligon</div>
             <div className="svg-viewport editor-viewport" ref={viewportRef} tabIndex={0} aria-label="Area kerja digitasi"
               style={{ cursor }} onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={handlePointerUp}
@@ -571,10 +622,17 @@ export function InteractivePolygonOverlay({
               <div className="svg-stage" style={stageStyle}>
                 <img src={showDetectedOverlay && overlayImageUrl ? overlayImageUrl : imageUrl} alt="Peta Bidang"
                   className="stage-img" crossOrigin="anonymous" onLoad={handleImageLoad} draggable={false} style={{ filter }} />
-                {!!camera.scale && <svg className={`stage-svg mode-${editMode}`} viewBox={`0 0 ${imageWidth} ${imageHeight}`} preserveAspectRatio="none">
+                {!!camera.scale && <svg className="stage-svg" viewBox={`0 0 ${imageWidth} ${imageHeight}`} preserveAspectRatio="none">
                   {showCandidates && <OtherParcels candidates={candidates} activeId={editMode === "draw" && !redraw ? null : activeId} unit={unit} />}
+                  {editMode === "move" && showFinalPolygon && !preview && points.length >= 3 && points.map(([x, y], i) => {
+                    const [nx, ny] = points[(i + 1) % points.length];
+                    return <line key={i} data-edge={i} x1={x} y1={y} x2={nx} y2={ny} stroke="transparent"
+                      strokeWidth={UI.snapPx} vectorEffect="non-scaling-stroke" pointerEvents="stroke" />;
+                  })}
                   {showFinalPolygon && <g pointerEvents="none">
                     {displayPoints.length >= 3 ? <polygon points={pointList(displayPoints)} fill={palette.fill}
+                      data-parcel={editMode === "pick" ? activeId ?? undefined : undefined}
+                      pointerEvents={editMode === "pick" ? "visiblePainted" : undefined}
                       stroke={palette.stroke} strokeWidth={UI.selectedStrokePx} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
                       : displayPoints.length === 2 && <polyline points={pointList(displayPoints)} fill="none"
                         stroke={palette.stroke} strokeWidth={UI.selectedStrokePx} vectorEffect="non-scaling-stroke" />}
@@ -587,18 +645,20 @@ export function InteractivePolygonOverlay({
                     ))}
                     {displayPoints.map((point, idx) => <Vertex key={idx} point={point} unit={unit} color={palette.stroke}
                       label={editMode === "draw" || candidates.length <= 1 ? `${idx + 1}` : `K${k}-${idx + 1}`}
-                      hovered={idx === hover} selected={idx === selectedVertex} />)}
+                      hovered={editMode === "move" && idx === hover} selected={idx === selectedVertex}
+                      deleting={editMode === "delete" && idx === hover} />)}
                     <ParcelLabel point={activeLabelPoint} unit={unit} color={palette.stroke} index={k} />
                   </g>}
                   {snap && <g className="snap-marker" pointerEvents="none" aria-hidden="true">
-                    <circle cx={snap[0]} cy={snap[1]} r={UI.snapMarkerPx * unit} fill="none" stroke="#fff" strokeWidth={4} vectorEffect="non-scaling-stroke" />
-                    <circle cx={snap[0]} cy={snap[1]} r={UI.snapMarkerPx * unit} fill="none" stroke="#0f8a57" strokeWidth={2} vectorEffect="non-scaling-stroke" />
+                    {snap.edge && <polyline points={pointList(snap.edge)} fill="none" stroke="#0f8a57"
+                      strokeWidth={3} strokeLinecap="round" vectorEffect="non-scaling-stroke" />}
+                    {(snap.markers ?? snap.points).map(([x, y], i) => <circle key={i} cx={x} cy={y} r={UI.snapMarkerPx * unit}
+                      fill="none" stroke="#0f8a57" strokeWidth={2} vectorEffect="non-scaling-stroke" />)}
                   </g>}
                 </svg>}
               </div>
             </div>
           </div>
-        </div>
         <aside className="editor-controls-stack">
           <div className="editor-controls-card">
             <label className="control-group"><span className="control-label">Poligon aktif</span>
@@ -611,8 +671,8 @@ export function InteractivePolygonOverlay({
             <div className="control-group">
               <span className="control-label">Mode edit</span>
               <div className="radio-stack">
-                {([ ["move", "Geser vertex"], ["add", "Tambah vertex"], ["delete", "Hapus vertex"],
-                  ["pick", "Pilih bidang (klik kotak)"], ["view", "Hanya lihat"] ] as const).map(([mode, label]) => (
+                {([ ["move", "Geser vertex / sisi"], ["add", "Tambah vertex"], ["delete", "Hapus vertex"],
+                  ["pick", "Pilih bidang (klik kotak)"] ] as const).map(([mode, label]) => (
                   <label key={mode} className="radio-option">
                     <input type="radio" name="editMode" checked={editMode === mode} disabled={activeId === null && (mode === "add" || mode === "delete")}
                       onChange={() => setMode(mode)} /> <span>{label}</span>
@@ -626,7 +686,7 @@ export function InteractivePolygonOverlay({
                 onChange={(e) => setTolerancePx(Number(e.target.value))} className="brand-slider" />
             </label>
             <label className="radio-option"><input type="checkbox" checked={snapEnabled}
-              onChange={(e) => { setSnapEnabled(e.target.checked); setSnap(null); }} /> Snapping vertex ({UI.snapPx} px)</label>
+              onChange={(e) => { setSnapEnabled(e.target.checked); setSnap(null); }} /> Snapping vertex dan sisi ({UI.snapPx} px)</label>
             <div><span className={valid ? "badge-valid" : "badge-invalid"}>{valid ? "VALID" : "TIDAK VALID"}</span></div>
             <div className="metric-grid">
               <div className="metric-box"><div className="metric-label">Vertex</div><div className="metric-value">{displayPoints.length}</div></div>
@@ -640,7 +700,7 @@ export function InteractivePolygonOverlay({
             ) : (
               <div className="calibration-summary-box">
                 <div className="cal-summary-row">
-                  <span>Luas resmi:</span>
+                  <span>{areaLocked ? "Luas resmi (terkunci):" : "Luas resmi:"}</span>
                   <strong>{officialAreaM2 === null ? "—" : `${formatAreaM2(officialAreaM2)} m²`}</strong>
                 </div>
                 {diffInfo && (
@@ -682,7 +742,8 @@ export function InteractivePolygonOverlay({
                 if (commit(next)) setSelectedVertex(-1);
               }}>Perbaiki otomatis</button>
               <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => setMode("draw", true)}>Gambar ulang</button>
-              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={onDeletePolygon}>Hapus polygon</button>
+              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw" || areaLocked}
+                title={areaLocked ? "Buka kunci luas sebelum menghapus bidang." : undefined} onClick={onDeletePolygon}>Hapus polygon</button>
             </div>
             <button type="button" className="primary-btn full-width" disabled={!valid || editMode === "draw" || picking} onClick={onNextStep}>
               Lanjut ke Kalibrasi &amp; CRS →

@@ -1,6 +1,6 @@
 import { Mask } from 'image-js';
 import type { DetectedObjectItem, GeoJSONGeometry, UploadDigitizeResponse } from '../types/geospatial';
-import { AUTO_TOLERANCE, cleanAutoRing, perimeter, restoreCorners, simplifyAutoContour, usableAutoRing } from './autoParcelGeometry';
+import { cleanAutoRing, detectedTopologyCheck, perimeter, restoreCorners, simplifyAutoContour, simplifyDetectedRing, usableAutoRing } from './autoParcelGeometry';
 import { computePixelArea, isDuplicateParcel, type ImagePoint } from './digitizingGeometry';
 import { bridgeDashes, closeMask, components, prepareParcelMasks, squareMorph, unionMasks } from './parcelMasks';
 
@@ -52,7 +52,7 @@ function support(ring: ImagePoint[], evidence: Uint8Array, w: number) {
     min: Math.min(...edges.filter(([, l]) => l >= 12).map(([s]) => s), 1) };
 }
 
-function detectScan(data: Uint8ClampedArray, w: number, h: number, tolerance: number, seed?: ImagePoint) {
+function detectScan(data: Uint8ClampedArray, w: number, h: number, seed?: ImagePoint, existingRings: ImagePoint[][] = []) {
   const { highlight, ink, thick, hasHighlight } = prepareParcelMasks(data, w, h);
   const size = w * h, short = Math.min(w, h);
   const band = Math.min(9, Math.max(4, Math.round(short * 0.012)));
@@ -75,7 +75,7 @@ function detectScan(data: Uint8ClampedArray, w: number, h: number, tolerance: nu
       const mask = new Mask(cw, ch);
       for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) if (smooth[y * cw + x]) mask.setBit(x, y, 1);
       const raw: ImagePoint[] = mask.getExternalContour().map(({ column, row }) => [column + c.minX - pad, row + c.minY - pad]);
-      const geometry = simplifyAutoContour(raw, tolerance);
+      const geometry = simplifyAutoContour(raw);
       if (!geometry) continue;
       const { ring, epsilon, turnDeg } = geometry;
       const initialYellow = hasHighlight ? support(ring, yellowNear, w).mean : 0;
@@ -85,6 +85,10 @@ function detectScan(data: Uint8ClampedArray, w: number, h: number, tolerance: nu
       const snapped = restoreCorners(guided, ink, w, h, epsilon, band, visibleNear);
       let points = cleanAutoRing(snapped, epsilon, turnDeg);
       if (!points.length) points = ring;
+      if (existingRings.length && usableAutoRing(raw) && !detectedTopologyCheck(raw, existingRings)(points)) {
+        // Try safe shortcuts on the raw boundary instead of returning every contour pixel.
+        points = simplifyDetectedRing(raw, existingRings);
+      }
       if (seed && !contains(points, seed)) continue;
       const area = computePixelArea(points);
       if (area < minArea || area > size * 0.93) continue;
@@ -129,7 +133,7 @@ function detectScan(data: Uint8ClampedArray, w: number, h: number, tolerance: nu
   for (const c of candidates) {
     if (c.score < candidates[0].score * 0.63) break;
     if (!accepted.some((other) => isDuplicateParcel(c.points, other.points))) accepted.push(c);
-    if (accepted.length === 5 || (seed && accepted.length)) break;
+    if (seed && accepted.length) break;
   }
   return accepted;
 }
@@ -143,11 +147,16 @@ function toOriginal(points: ImagePoint[], scan: Awaited<ReturnType<typeof readSc
 }
 
 export async function detectParcelFromClick(imageUrl: string, clickX: number, clickY: number,
-  tolerance: number = AUTO_TOLERANCE.initial): Promise<ImagePoint[]> {
+  existingRings: ImagePoint[][] = []): Promise<ImagePoint[]> {
   const scan = await readScan(imageUrl);
-  const seed: ImagePoint = [(clickX + 0.5) * scan.w / scan.originalWidth - 0.5, (clickY + 0.5) * scan.h / scan.originalHeight - 0.5];
-  const result = detectScan(scan.data, scan.w, scan.h, tolerance, seed)[0];
-  const points = result ? toOriginal(result.points, scan) : [];
+  const toWorking = ([x, y]: ImagePoint): ImagePoint => [
+    (x + 0.5) * scan.w / scan.originalWidth - 0.5,
+    (y + 0.5) * scan.h / scan.originalHeight - 0.5,
+  ];
+  const seed = toWorking([clickX, clickY]);
+  const result = detectScan(scan.data, scan.w, scan.h, seed, existingRings.map((ring) => ring.map(toWorking)))[0];
+  const original = result ? toOriginal(result.points, scan) : [];
+  const points = simplifyDetectedRing(original, existingRings);
   if (!usableAutoRing(points) || !contains(points, [clickX, clickY])) {
     throw new Error('Tidak ditemukan batas bidang tertutup yang valid. Klik di bagian dalam bidang atau gambar manual.');
   }
@@ -165,18 +174,19 @@ function pixelsToGeojson(pts: ImagePoint[], metersPerPixel: number): GeoJSONGeom
   return { type: 'Polygon', coordinates: [ring] };
 }
 
-export async function detectImageInBrowser(file: File, metersPerPixel: number,
-  tolerance: number = AUTO_TOLERANCE.initial): Promise<UploadDigitizeResponse> {
+export async function detectImageInBrowser(file: File, metersPerPixel: number): Promise<UploadDigitizeResponse> {
   const imageUrl = URL.createObjectURL(file);
   try {
     const scan = await readScan(imageUrl);
-    const rings = detectScan(scan.data, scan.w, scan.h, tolerance)
-      .map((c) => toOriginal(c.points, scan)).filter(usableAutoRing);
+    const rings = detectScan(scan.data, scan.w, scan.h).map((c) => toOriginal(c.points, scan)).filter(usableAutoRing);
+    for (let i = 0; i < rings.length; i++) {
+      rings[i] = simplifyDetectedRing(rings[i], rings.filter((_, j) => i !== j));
+    }
     const detected: DetectedObjectItem[] = rings.map((points, idx) => {
       const area = computePixelArea(points);
       return {
         id: idx + 1, index: idx + 1, object_type: 'land_parcel', confidence_score: 0.94,
-        pixel_points: points, pixel_area: Math.round(area),
+        pixel_points: points, pixel_area: area,
         area_sqm: Number((area * metersPerPixel ** 2).toFixed(2)),
         perimeter_m: Number((perimeter(points) * metersPerPixel).toFixed(2)),
         geojson: pixelsToGeojson(points, metersPerPixel), validation_status: 'ready',

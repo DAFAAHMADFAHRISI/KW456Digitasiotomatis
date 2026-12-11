@@ -1,6 +1,6 @@
-import { computePixelArea, isPolygonValid, openRing, type ImagePoint } from './digitizingGeometry';
+import { computePixelArea, isPolygonValid, openRing, samePoint, type ImagePoint } from './digitizingGeometry';
+import { createSnapGeometryCheck, createSnapIndex } from './polygonSnapping';
 
-export const AUTO_TOLERANCE = { min: 0, max: 100, initial: 50 } as const;
 const MIN_COMPACTNESS = 0.055;
 const SPIKE_DEG = 20;
 const length = (a: ImagePoint, b: ImagePoint) => Math.hypot(b[0] - a[0], b[1] - a[1]);
@@ -80,14 +80,54 @@ export function cleanAutoRing(input: ImagePoint[], epsilon: number, turnDeg: num
   return signed < 0 ? [points[0], ...points.slice(1).reverse()] : points;
 }
 
-export function simplifyAutoContour(raw: ImagePoint[], tolerance: number = AUTO_TOLERANCE.initial) {
-  const points = openRing(raw);
-  if (points.length < 3) return null;
-  const t = Number.isFinite(tolerance) ? Math.max(0, Math.min(100, tolerance)) / 100 : 0.5;
-  // Parcel-scale epsilon (working pixels), capped to preserve short real corners.
-  const size = Math.sqrt(computePixelArea(points));
-  const epsilon = Math.max(1.25, Math.min(5, size * 0.011)) * (0.70 + 0.65 * t);
-  const turnDeg = 6 + 4 * t;
+function uniqueSamples(raw: ImagePoint[]) {
+  return openRing(openRing(raw).filter((p, i, ring) => i === 0 || !samePoint(p, ring[i - 1])));
+}
+
+function tolerance(area: number) {
+  // The pre-regression detector used parcel size in working-image pixels.
+  return Math.max(1.25, Math.min(5, Math.sqrt(area) * 0.011)) * 1.025;
+}
+
+function validReduction(points: ImagePoint[], candidate: ImagePoint[], area: number, epsilon: number) {
+  return candidate.length < points.length && isPolygonValid(candidate) &&
+    Math.abs(computePixelArea(candidate) / area - 1) <= 0.025 &&
+    points.every((p) => candidate.some((a, i) => distanceSq(p, a, candidate[(i + 1) % candidate.length]) <= epsilon ** 2));
+}
+
+export function detectedTopologyCheck(points: ImagePoint[], neighbors: ImagePoint[][]) {
+  return neighbors.length ? createSnapGeometryCheck(
+    createSnapIndex(neighbors.map((pixel_points, id) => ({ id, pixel_points }))), points, null,
+  ) : () => true;
+}
+
+/** Simplify detected geometry without moving shared sides or junctions. */
+export function simplifyDetectedRing(raw: ImagePoint[], neighbors: ImagePoint[][] = []): ImagePoint[] {
+  const points = uniqueSamples(raw);
+  if (!isPolygonValid(points)) return points;
+  const area = computePixelArea(points);
+  const epsilon = tolerance(area);
+  const keepsTopology = detectedTopologyCheck(points, neighbors);
+  for (const factor of [1, 0.65, 0.4]) {
+    const budget = epsilon * factor;
+    const rdpRing = closedRdp(points, budget);
+    for (const candidate of [cleanAutoRing(rdpRing, budget, 8), rdpRing]) {
+      if (validReduction(points, candidate, area, budget) && keepsTopology(candidate)) return candidate;
+    }
+  }
+  // If a shortcut crosses a protected boundary, still remove exact straight-line
+  // samples. This changes vertex count but not the geometric footprint.
+  const collinear = points.filter((p, i) => distanceSq(p,
+    points[(i + points.length - 1) % points.length], points[(i + 1) % points.length]) > 1e-16);
+  return collinear.length < points.length && isPolygonValid(collinear) && keepsTopology(collinear) ? collinear : points;
+}
+
+export function simplifyAutoContour(raw: ImagePoint[]) {
+  const points = uniqueSamples(raw);
+  const area = computePixelArea(points);
+  if (points.length < 3 || area < 25) return null;
+  const epsilon = tolerance(area);
+  const turnDeg = 8;
   for (const factor of [1, 0.65, 0.4]) {
     const ring = cleanAutoRing(closedRdp(points, epsilon * factor), epsilon, turnDeg);
     if (ring.length) return { ring, epsilon, turnDeg };

@@ -2,7 +2,7 @@
 
 import io
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Iterator, List, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -161,47 +161,46 @@ def _douglas_peucker(pts: List[Tuple[int, int]], epsilon: float) -> List[Tuple[i
     return combined if len(combined) >= 3 else pts
 
 
-def _simplify_parcel_polygon(
-    pts: List[Tuple[int, int]], img_diag: float
-) -> List[Tuple[int, int]]:
-    """Merge tiny near-duplicate vertices and drop near-collinear intermediate vertices."""
-    if len(pts) <= 3:
-        return pts
+def _contour_budget(area: float) -> Tuple[float, float]:
+    span = area ** 0.5
+    return max(0.65, min(4.0, span * 0.012)), max(1.25, min(3.0, span * 0.014))
 
-    min_edge = max(6.0, img_diag * 0.020)
-    merged: List[Tuple[int, int]] = [pts[0]]
-    for pt in pts[1:]:
-        dx = pt[0] - merged[-1][0]
-        dy = pt[1] - merged[-1][1]
-        if (dx * dx + dy * dy) ** 0.5 >= min_edge:
-            merged.append(pt)
-    if len(merged) > 3:
-        dx = merged[0][0] - merged[-1][0]
-        dy = merged[0][1] - merged[-1][1]
-        if (dx * dx + dy * dy) ** 0.5 < min_edge:
-            merged.pop()
 
-    if len(merged) <= 3:
-        return merged
-
-    cos_thresh = float(np.cos(np.radians(12.0)))
-    cleaned: List[Tuple[int, int]] = []
-    n = len(merged)
-    for i in range(n):
-        p_prev = merged[(i - 1) % n]
-        p_curr = merged[i]
-        p_next = merged[(i + 1) % n]
-        v1 = np.array([p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]], dtype=float)
-        v2 = np.array([p_next[0] - p_curr[0], p_next[1] - p_curr[1]], dtype=float)
-        n1 = np.linalg.norm(v1)
-        n2 = np.linalg.norm(v2)
-        if n1 == 0 or n2 == 0:
+def _bounded_contour_approximations(
+    original: Polygon, points: List[Tuple[int, int]], raster: bool = False
+) -> Iterator[Tuple[Polygon, List[Tuple[int, int]]]]:
+    """Yield valid reductions whose area and boundary stay close to the detected outline."""
+    base, max_deviation = _contour_budget(original.area)
+    tolerances = [(base * factor, False) for factor in (0.65, 1.0, 1.5, 2.0)]
+    if raster:
+        # Raw masks digitize the ink, including its thickness and raster wiggle.
+        # Use the old perimeter-based RDP as a fallback, bounded by the parcel's short span.
+        x1, y1, x2, y2 = original.bounds
+        noise_budget = min(original.length * 0.012, min(x2 - x1, y2 - y1) * 0.025)
+        if noise_budget > max_deviation:
+            tolerances.extend((noise_budget * factor, True) for factor in (0.75, 1.0))
+    for epsilon, raster_fallback in tolerances:
+        if original.is_valid and not raster_fallback:
+            shape = original.simplify(epsilon, preserve_topology=True)
+            ring = [(int(x), int(y)) for x, y in list(shape.exterior.coords)[:-1]]
+        else:
+            ring = _douglas_peucker(points, epsilon)
+        if not 3 <= len(ring) < len(points):
             continue
-        cos_ang = float(np.dot(v1, v2) / (n1 * n2))
-        if cos_ang < cos_thresh:
-            cleaned.append(p_curr)
+        proposed = Polygon(ring)
+        if not proposed.is_valid or abs(proposed.area / original.area - 1) > 0.025:
+            continue
+        deviation = max(max_deviation, epsilon) if raster_fallback else max_deviation
+        if original.boundary.hausdorff_distance(proposed.boundary) <= deviation:
+            yield proposed, ring
 
-    return cleaned if len(cleaned) >= 3 else merged
+
+def _simplify_parcel_polygon(points: List[Tuple[int, int]], original: Polygon) -> List[Tuple[int, int]]:
+    best = points if original.is_valid else []
+    for _, ring in _bounded_contour_approximations(original, points, raster=True):
+        if not best or len(ring) < len(best):
+            best = ring
+    return best
 
 
 def _fit_line_weighted_pca(
@@ -367,8 +366,6 @@ def _build_candidate(
     yellow_mask: np.ndarray,
     thick_dark: np.ndarray,
     img_area: float,
-    img_diag: float,
-    eps_ratio: float = 0.012,
     base_bonus: float = 0.0,
 ) -> DetectedCandidate | None:
     """Extract, simplify, snap, and score a single parcel mask."""
@@ -384,16 +381,17 @@ def _build_candidate(
     if area < img_area * 0.015 and not _has_parcel_number_inside(gray, mask):
         return None
 
-    simplified_dp = _douglas_peucker(raw_boundary, max(3.5, peri * eps_ratio))
-    if len(simplified_dp) < 3:
-        return None
-
-    pts = _simplify_parcel_polygon(simplified_dp, img_diag)
-    pts = _snap_polygon_to_straight_lines(pts, gray, yellow_mask)
+    pts = _simplify_parcel_polygon(raw_boundary, poly_raw)
     if len(pts) < 3:
         return None
-
     poly_final = Polygon(pts)
+    snapped = _snap_polygon_to_straight_lines(pts, gray, yellow_mask)
+    snapped_shape = Polygon(snapped)
+    # Line fitting compensates for the raster/ink offset, but must not erase local corners.
+    budget = _contour_budget(area)[1] + 2.0
+    if (snapped_shape.is_valid and abs(snapped_shape.area / area - 1) <= 0.05
+            and poly_raw.boundary.hausdorff_distance(snapped_shape.boundary) <= budget):
+        pts, poly_final = snapped, snapped_shape
     if not poly_final.is_valid or poly_final.area < img_area * 0.004:
         return None
 
@@ -469,7 +467,6 @@ def _detect_yellow_parcels(
     """Detect yellow-highlighted parcel loops using paper-relative saturation."""
     h, w = gray.shape
     img_area = float(h * w)
-    img_diag = float((h * h + w * w) ** 0.5)
     hue, sat, val = hsv
     median_s = float(np.median(sat))
 
@@ -505,7 +502,7 @@ def _detect_yellow_parcels(
             touches = int(bx <= 2) + int(by <= 2) + int(bx2 >= w - 3) + int(by2 >= h - 3)
             if touches >= 3:
                 continue
-            cand = _build_candidate(comp, gray, ymask, thick_dark, img_area, img_diag, eps_ratio=0.014, base_bonus=25.0)
+            cand = _build_candidate(comp, gray, ymask, thick_dark, img_area, base_bonus=25.0)
             if cand is not None:
                 results.append(cand)
         if not results:
@@ -526,7 +523,7 @@ def _detect_yellow_parcels(
                 except Exception:
                     continue
                 hpts = [(int(pts_xy[i, 0]), int(pts_xy[i, 1])) for i in hull.vertices]
-                simp = _simplify_parcel_polygon(_douglas_peucker(hpts, max(6.0, img_diag * 0.015)), img_diag)
+                simp = _simplify_parcel_polygon(hpts, Polygon(hpts))
                 snapped = _snap_polygon_to_straight_lines(simp, gray, ymask)
                 if len(snapped) >= 3:
                     poly_h = Polygon(snapped)
@@ -553,7 +550,6 @@ def _detect_thick_dark_parcels(
     """Detect parcels enclosed by thick dark ink borders (e.g. parcel 05709)."""
     h, w = gray.shape
     img_area = float(h * w)
-    img_diag = float((h * h + w * w) ** 0.5)
 
     close_rad = max(1, int(round(min(h, w) * 0.004)))
     closed = ndimage.binary_closing(thick_dark, structure=_disk_kernel(close_rad), iterations=1)
@@ -572,7 +568,7 @@ def _detect_thick_dark_parcels(
         smooth_rad = max(6, int(round(min(h, w) * 0.030)))
         comp_solid = ndimage.binary_closing(comp_solid, structure=_disk_kernel(smooth_rad))
         cand = _build_candidate(
-            comp_solid, gray, yellow_mask, thick_dark, img_area, img_diag, eps_ratio=0.015, base_bonus=120.0
+            comp_solid, gray, yellow_mask, thick_dark, img_area, base_bonus=120.0
         )
         if cand is not None:
             results.append(cand)
@@ -585,7 +581,6 @@ def _detect_closed_interior_parcels(
     """Fallback: detect closed interior parcels on maps with thinner boundary lines."""
     h, w = gray.shape
     img_area = float(h * w)
-    img_diag = float((h * h + w * w) ** 0.5)
 
     local_mean = ndimage.uniform_filter(gray.astype(np.float32), size=17)
     lines = (gray < (local_mean - 7.0)) | (gray < 125)
@@ -604,11 +599,35 @@ def _detect_closed_interior_parcels(
             continue
         comp_solid = ndimage.binary_fill_holes(comp)
         cand = _build_candidate(
-            comp_solid, gray, yellow_mask, thick_dark, img_area, img_diag, eps_ratio=0.015, base_bonus=0.0
+            comp_solid, gray, yellow_mask, thick_dark, img_area, base_bonus=0.0
         )
         if cand is not None:
             results.append(cand)
     return results
+
+
+def _adaptive_reduce_candidates(candidates: List[DetectedCandidate]) -> None:
+    """Reduce detected outlines before computing the response and its raster overlay."""
+    originals = [Polygon(candidate.pixel_points) for candidate in candidates]
+    footprints = originals.copy()
+    for i, (candidate, original) in enumerate(zip(candidates, originals)):
+        _, max_deviation = _contour_budget(original.area)
+        near_neighbor = any(j != i and original.distance(neighbor) <= max_deviation for j, neighbor in enumerate(footprints))
+        best, best_ring = original, candidate.pixel_points
+        for proposed, ring in _bounded_contour_approximations(original, candidate.pixel_points):
+            if len(ring) >= len(best_ring):
+                continue
+            if near_neighbor:
+                # Redundant collinear samples may be dropped even on a shared boundary.
+                if not proposed.equals(original):
+                    continue
+            elif any(j != i and proposed.intersects(neighbor) for j, neighbor in enumerate(footprints)):
+                continue
+            best, best_ring = proposed, ring
+        candidate.pixel_points = best_ring
+        candidate.pixel_area = best.area
+        candidate.pixel_perimeter = best.length
+        footprints[i] = best
 
 
 def _detect_polygons_internal(rgb: np.ndarray) -> Tuple[List[DetectedCandidate], bytes]:
@@ -675,10 +694,11 @@ def _detect_polygons_internal(rgb: np.ndarray) -> Tuple[List[DetectedCandidate],
         candidates = [
             c for idx, c in enumerate(deduped)
             if idx == 0 or (c.priority_score >= best_score * 0.55 and c.priority_score >= 80.0)
-        ][:5]
+        ]
     else:
         candidates = []
 
+    _adaptive_reduce_candidates(candidates)
     for i, c in enumerate(candidates, start=1):
         c.index = i
 
