@@ -67,16 +67,16 @@ export function* projectParcels(payload: BatchExportPayload): Generator<Projecte
     ids.add(parcel_id);
     labels.add(id);
     const ring: Point[] = pixel_points.map(([px, py]) => [originX + (px - refX) * scale, originY - (py - refY) * scale]);
-    const area = computePixelArea(ring);
+    const area = computePixelArea(pixel_points) * (scale ** 2);
     if (ring.some((p) => !p.every(Number.isFinite)) || !Number.isFinite(area * 100) || !area) throw new Error(`Hasil proyeksi ${id} tidak valid.`);
-    if (official_area_m2 !== undefined && (!Number.isFinite(official_area_m2 * 100) || official_area_m2 < 0.01)) {
+    if (official_area_m2 !== undefined && (!Number.isFinite(official_area_m2) || official_area_m2 <= 0)) {
       throw new Error(`Luas resmi ${id} tidak valid.`);
     }
     ring.push(ring[0]);
     const attrs = Object.fromEntries(Object.entries(parcel.attributes).map(([key, value]) => [key, value.trim()]).filter(([, value]) => value));
     yield { ring, properties: {
-      ...attrs, id, parcel_id, crs, luas_m2: Math.round(area * 100) / 100,
-      ...(official_area_m2 === undefined ? {} : { luas_resmi_m2: Math.round(official_area_m2 * 100) / 100 }),
+      ...attrs, id, parcel_id, crs, luas_m2: area,
+      ...(official_area_m2 === undefined ? {} : { luas_resmi_m2: official_area_m2 }),
     } };
   }
 }
@@ -159,7 +159,7 @@ function buildDbf(parcels: ProjectedParcel[]) {
   const format = (value: string | number, decimals: number) => typeof value === "number" ? value.toFixed(decimals) : value;
   for (const { properties } of parcels) {
     for (const [name, value] of Object.entries(properties)) {
-      const decimals = name === "luas_m2" || name === "luas_resmi_m2" ? 2 : 0;
+      const decimals = name === "luas_m2" || name === "luas_resmi_m2" ? 8 : 0;
       const len = encoder.encode(format(value, decimals)).length;
       if (len > 254) throw new Error(`${properties.id}: atribut ${name} melebihi batas Shapefile (254 byte). Gunakan GeoJSON atau GeoPackage.`);
       const field = fields.get(name);

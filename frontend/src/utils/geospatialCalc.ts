@@ -1,18 +1,6 @@
 import type { AreaDiffResult } from "../types/geospatial";
 
-/**
- * Compute polygon area in square pixels (px²) using the shoelace formula.
- */
-export function computePixelArea(pts: [number, number][]): number {
-  if (pts.length < 3) return 0;
-  let sum = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const [x1, y1] = pts[i];
-    const [x2, y2] = pts[(i + 1) % pts.length];
-    sum += x1 * y2 - x2 * y1;
-  }
-  return Math.abs(sum) / 2;
-}
+export { computePixelArea } from "./digitizingGeometry";
 
 /**
  * Compute Euclidean length in pixels for each closed-polygon edge.
@@ -109,8 +97,7 @@ export function computeAreaDiff(
   officialAreaM2: number
 ): AreaDiffResult {
   const diffM2 = areaM2 - officialAreaM2;
-  const rawPct = officialAreaM2 > 0 ? (diffM2 / officialAreaM2) * 100 : 0;
-  const diffPercent = Math.abs(rawPct) < 0.0001 ? 0 : rawPct;
+  const diffPercent = officialAreaM2 > 0 ? (diffM2 / officialAreaM2) * 100 : 0;
   const absPct = Math.abs(diffPercent);
   const status = absPct <= 1 ? "good" : absPct <= 5 ? "warn" : "bad";
   return { diffM2, diffPercent, status };

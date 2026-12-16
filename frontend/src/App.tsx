@@ -2,16 +2,14 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { apiClient } from "./api/client";
 import { DigitizationPreview } from "./components/DigitizationPreview";
 import { InteractivePolygonOverlay } from "./components/InteractivePolygonOverlay";
+import { usePhotoConversion } from "./hooks/usePhotoConversion";
 import { computePixelArea, isDuplicateParcel, isPolygonValid, openRing, type ImagePoint } from "./utils/digitizingGeometry";
-import { AREA_LOCK_TOLERANCE_M2, areaLockError, fitLockedAreas } from "./utils/parcelAreaLock";
 import { createSnapGeometryCheck, createSnapIndex } from "./utils/polygonSnapping";
-import { AreaAdjustmentPreview } from "./components/AreaAdjustmentPreview";
 import type {
   DetectedObjectItem,
   ExportFormat,
   ExportResponse,
   ParcelAttributes,
-  UploadDigitizeResponse,
   WorkflowStep,
 } from "./types/geospatial";
 import { computeAreaDiff, formatPercentId, formatSignedDiffM2 } from "./utils/geospatialCalc";
@@ -59,14 +57,27 @@ const EXPORT_FORMATS: { value: ExportFormat; label: string }[] = [
 const EMPTY_POINTS: ImagePoint[] = [];
 const DEFAULT_SCALE_M_PER_PX = 0.25;
 const DEFAULT_EXPORT_NAME = "hasil_digitasi";
-type Calibration = { scale: number; parcelIndex: number };
+type Calibration = { parcelId: number | null; areaFactor: number };
 type AreaSettings = { areas: Record<number, number>; locks: Record<number, number>; calibration: Calibration | null };
-type Adjustment = { settings: AreaSettings; parcels: DetectedObjectItem[] };
+type History<T> = { undo: T[]; redo: T[] };
+type EditorSnapshot = {
+  candidates: DetectedObjectItem[]; activeId: number | null; settings: AreaSettings;
+  initialPoints: Record<number, ImagePoint[]>; attributes: Record<number, ParcelAttributes>;
+  areaDrafts: Record<number, string>; lockDrafts: Record<number, boolean>;
+  exportSelection: Set<number> | null; referencePixel: ImagePoint | null;
+};
+const EMPTY_HISTORY = { undo: [], redo: [] };
 const EMPTY_AREA_SETTINGS: AreaSettings = { areas: {}, locks: {}, calibration: null };
 const areaFormat = new Intl.NumberFormat("id-ID", { maximumFractionDigits: 2 });
 const EMPTY_ATTRIBUTES: ParcelAttributes = {
   nama_pemilik: "", no_hak: "", nib: "", desa: "", kecamatan: "", keterangan: "",
 };
+
+function withoutParcel<T>(values: Record<number, T>, id: number) {
+  const next = { ...values };
+  delete next[id];
+  return next;
+}
 
 function AreaLockStatus({ locked }: { locked: boolean }) {
   return <span className="area-lock-status"><span aria-hidden="true">{locked ? "🔒" : "🔓"}</span> {locked ? "Terkunci" : "Tidak terkunci"}</span>;
@@ -77,8 +88,12 @@ export function App() {
 
   // Upload & candidates
   const [uploading, setUploading] = useState(false);
+  const photoBusy = useRef(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadResult, setUploadResult] = useState<UploadDigitizeResponse | null>(null);
+  const conversion = usePhotoConversion();
+  const { photo } = conversion;
+  const [detecting, setDetecting] = useState(false);
+  const [converted, setConverted] = useState(false);
   const [candidates, setCandidates] = useState<DetectedObjectItem[]>([]);
   const [initialPointsMap, setInitialPointsMap] = useState<Record<number, [number, number][]>>({});
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -90,8 +105,7 @@ export function App() {
   const [areaDraftsById, setAreaDraftsById] = useState<Record<number, string>>({});
   const [lockDrafts, setLockDrafts] = useState<Record<number, boolean>>({});
   const [areaMessage, setAreaMessage] = useState("");
-  const [adjustment, setAdjustment] = useState<Adjustment | null>(null);
-  const [adjustmentHistory, setAdjustmentHistory] = useState<{ undo: Adjustment[]; redo: Adjustment[] }>({ undo: [], redo: [] });
+  const [editorHistory, setEditorHistory] = useState<History<EditorSnapshot>>(EMPTY_HISTORY);
   const [projectedCrs, setProjectedCrs] = useState<string>("EPSG:23836");
   const [useCustomAnchor, setUseCustomAnchor] = useState<boolean>(false);
   const [anchorX, setAnchorX] = useState<string>("238000");
@@ -138,26 +152,25 @@ export function App() {
     [activeCandidate]
   );
 
-  const calibratedScale = calibration?.scale ?? null;
+  const calibratedScale = calibration && Math.sqrt(calibration.areaFactor);
   const scaleToUse = calibratedScale ?? DEFAULT_SCALE_M_PER_PX;
+  const areaFactor = calibration?.areaFactor ?? DEFAULT_SCALE_M_PER_PX ** 2;
+  const calibrationParcel = candidates.find((c) => c.id === calibration?.parcelId);
   const savedArea = activeCandidate ? savedAreasById[activeCandidate.id] : undefined;
-  const estimatedArea = Math.round(activePixelArea * scaleToUse ** 2 * 100) / 100;
-  const areaDiff = savedArea === undefined ? null : computeAreaDiff(activePixelArea * scaleToUse ** 2, savedArea);
+  const estimatedArea = activePixelArea * areaFactor;
+  const areaDiff = savedArea === undefined ? null : computeAreaDiff(estimatedArea, savedArea);
   const areaDraft = activeCandidate ? areaDraftsById[activeCandidate.id] : undefined;
   const areaInput = areaDraft ?? String(savedArea ?? "");
   const enteredArea = Number(areaInput);
-  const roundedAreaCents = Math.round(enteredArea * 100);
-  const areaToSave = roundedAreaCents / 100;
-  const validArea = Number.isSafeInteger(roundedAreaCents) && roundedAreaCents > 0 && enteredArea === areaToSave;
+  const validArea = Number.isFinite(enteredArea) && enteredArea > 0;
   const validCalibrationGeometry = useMemo(() => step === "kalibrasi" && activeCandidate !== null &&
     Number.isFinite(activePixelArea) && isPolygonValid(activeCandidate.pixel_points), [step, activeCandidate, activePixelArea]);
-  const nextScale = validArea && validCalibrationGeometry ? Math.sqrt(areaToSave / activePixelArea) : null;
+  const nextAreaFactor = validArea && validCalibrationGeometry ? enteredArea / activePixelArea : null;
   const locked = activeCandidate !== null && areaLocks[activeCandidate.id] !== undefined;
   const lockRequested = activeCandidate !== null && (lockDrafts[activeCandidate.id] ?? locked);
   const hasLocks = Object.keys(areaLocks).length > 0;
-  const needsFit = locked && Math.abs(activePixelArea * scaleToUse ** 2 - (savedArea ?? 0)) > AREA_LOCK_TOLERANCE_M2;
-  const canSaveArea = !uploading && !exporting && !adjustment && nextScale !== null && Number.isFinite(nextScale) && nextScale > 0 &&
-    (areaToSave !== savedArea || locked !== lockRequested || needsFit || (!hasLocks && nextScale !== calibratedScale));
+  const canSaveArea = !uploading && !exporting && nextAreaFactor !== null && Number.isFinite(nextAreaFactor) && nextAreaFactor > 0 &&
+    (enteredArea !== savedArea || locked !== lockRequested || !calibrationParcel);
   const topologyIndex = useMemo(() => step === "digitasi" && hasLocks ? createSnapIndex(candidates) : null, [step, hasLocks, candidates]);
 
   function setAreaDraft(value: string) {
@@ -165,134 +178,143 @@ export function App() {
     setAreaDraftsById((all) => ({ ...all, [activeCandidate.id]: value }));
   }
 
-  function restoreAdjustment(snapshot: Adjustment) {
+  function editorSnapshot(): EditorSnapshot {
+    return { candidates, activeId, settings: areaSettings, initialPoints: initialPointsMap, attributes: attributesById,
+      areaDrafts: areaDraftsById, lockDrafts, exportSelection, referencePixel };
+  }
+
+  function restoreEditor(snapshot: EditorSnapshot) {
+    const currentIds = new Set(candidates.map(({ id }) => id));
     setAreaSettings(snapshot.settings);
-    setCandidates(snapshot.parcels);
-    setAreaDraftsById({});
-    setLockDrafts({});
+    setCandidates(snapshot.candidates);
+    setActiveId(snapshot.activeId);
+    setInitialPointsMap(snapshot.initialPoints);
+    setAttributesById(Object.fromEntries(snapshot.candidates.flatMap(({ id }) => {
+      const attributes = currentIds.has(id) ? attributesById[id] : snapshot.attributes[id];
+      return attributes ? [[id, attributes]] : [];
+    })));
+    setAreaDraftsById(snapshot.areaDrafts);
+    setLockDrafts(snapshot.lockDrafts);
+    setExportSelection(snapshot.exportSelection);
+    setReferencePixel(snapshot.referencePixel);
     setLastExport(null);
   }
 
-  function applyAdjustment(snapshot: Adjustment) {
-    setAdjustmentHistory((history) => ({
-      undo: [...history.undo.slice(-19), { settings: areaSettings, parcels: candidates }], redo: [],
-    }));
-    restoreAdjustment(snapshot);
-    setAdjustment(null);
-    setAreaMessage("Luas, skala bersama, dan status penguncian diperbarui.");
+  function applyEditor(snapshot: EditorSnapshot) {
+    setEditorHistory((history) => ({ undo: [...history.undo.slice(-19), editorSnapshot()], redo: [] }));
+    restoreEditor(snapshot);
+    setAreaMessage("");
   }
 
-  function proposeAdjustment(settings: AreaSettings) {
-    if (!uploadResult) return;
-    const parcels = fitLockedAreas(candidates, settings.locks, settings.calibration?.scale ?? DEFAULT_SCALE_M_PER_PX,
-      uploadResult.image_width, uploadResult.image_height);
-    if (parcels === candidates) applyAdjustment({ settings, parcels });
-    else {
-      setAdjustment({ settings, parcels });
-      setAreaMessage("");
-    }
+  function saveAreaSettings(settings: AreaSettings) {
+    applyEditor({ ...editorSnapshot(), settings, areaDrafts: {}, lockDrafts: {} });
+    setAreaMessage("Luas resmi dan status penguncian disimpan.");
   }
 
-  function playAdjustmentHistory(direction: "undo" | "redo") {
-    const entries = adjustmentHistory[direction];
-    if (!entries.length) return;
+  function playEditorHistory(direction: "undo" | "redo") {
+    const entries = editorHistory[direction];
+    if (!entries.length || photoBusy.current || exporting) return;
     const other = direction === "undo" ? "redo" : "undo";
-    setAdjustmentHistory({ ...adjustmentHistory, [direction]: entries.slice(0, -1),
-      [other]: [...adjustmentHistory[other], { settings: areaSettings, parcels: candidates }] });
-    restoreAdjustment(entries[entries.length - 1]);
-    setAreaMessage(direction === "undo" ? "Perubahan luas dan geometri dibatalkan." : "Perubahan luas dan geometri diterapkan kembali.");
+    setEditorHistory({ ...editorHistory, [direction]: entries.slice(0, -1), [other]: [...editorHistory[other], editorSnapshot()] });
+    restoreEditor(entries[entries.length - 1]);
+    setAreaMessage(direction === "undo" ? "Perubahan terakhir dibatalkan." : "Perubahan diterapkan kembali.");
   }
 
   function saveActiveArea() {
-    if (!activeCandidate || !canSaveArea || nextScale === null) return;
+    if (!activeCandidate || !canSaveArea || nextAreaFactor === null) return;
     const id = activeCandidate.id;
     const locks = { ...areaLocks };
-    if (lockRequested) locks[id] = areaToSave;
+    if (lockRequested) locks[id] = enteredArea;
     else delete locks[id];
-    // Unchecking a lock without changing its target should not recalibrate the map.
-    const unlockOnly = locked && !lockRequested && areaToSave === savedArea;
-    const nextCalibration = calibration && (Object.keys(locks).length || unlockOnly)
-      ? calibration : { scale: nextScale, parcelIndex: activeCandidate.index };
-    proposeAdjustment({ areas: { ...savedAreasById, [id]: areaToSave }, locks, calibration: nextCalibration });
+    const nextCalibration = !calibrationParcel || (calibrationParcel.id === id && enteredArea !== savedArea)
+      ? { parcelId: id, areaFactor: nextAreaFactor } : calibration;
+    saveAreaSettings({ areas: { ...savedAreasById, [id]: enteredArea }, locks, calibration: nextCalibration });
   }
 
   function setAllAreaLocks(enabled: boolean) {
-    if (enabled) proposeAdjustment({ ...areaSettings, locks: { ...savedAreasById } });
-    else applyAdjustment({ settings: { ...areaSettings, locks: {} }, parcels: candidates });
-  }
-
-  function clearAdjustmentHistory() {
-    setAdjustment(null);
-    setAdjustmentHistory({ undo: [], redo: [] });
-    setAreaMessage("");
+    saveAreaSettings({ ...areaSettings, locks: enabled ? { ...savedAreasById } : {} });
   }
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || photoBusy.current) return;
+    e.target.value = "";
+    if (!/\.(png|jpe?g|tiff?|bmp|webp)$/i.test(file.name)) {
+      setUploadError("Gunakan file PNG, JPG, JPEG, TIFF, BMP, atau WEBP.");
+      return;
+    }
 
+    photoBusy.current = true;
     setUploading(true);
     setUploadError(null);
-    // Selecting the same file again reruns detection.
-    e.target.value = "";
     try {
-      const res = await apiClient.uploadAndDetect(file, DEFAULT_SCALE_M_PER_PX);
-      setUploadResult(res);
+      await conversion.load(file);
       setLastExport(null);
       setExportError(null);
       setAreaSettings(EMPTY_AREA_SETTINGS);
       setAreaDraftsById({});
       setLockDrafts({});
-      clearAdjustmentHistory();
+      setEditorHistory(EMPTY_HISTORY);
+      setAreaMessage("");
       setAttributesById({});
       setExportSelection(null);
-      const detected = res.detected_objects.map((item) => ({ ...item, pixel_points: openRing(item.pixel_points) }));
-      setCandidates(detected);
-      setReferencePixel(detected[0]?.pixel_points[0] ?? null);
-      nextParcelId.current = detected.reduce((max, item) => Math.max(max, item.id, item.index), 0) + 1;
-      const initMap: Record<number, [number, number][]> = {};
-      for (const obj of detected) {
-        initMap[obj.id] = obj.pixel_points.map(([x, y]) => [x, y]);
-      }
-      setInitialPointsMap(initMap);
-      if (res.detected_objects.length > 0) {
-        setActiveId(res.detected_objects[0].id);
-      } else {
-        setActiveId(null);
-      }
+      setCandidates([]);
+      setInitialPointsMap({});
+      setActiveId(null);
+      setReferencePixel(null);
+      setConverted(false);
+      nextParcelId.current = 1;
       setCustomFilename("");
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : "Gagal memproses gambar.");
     } finally {
+      photoBusy.current = false;
       setUploading(false);
     }
   }
 
+  async function convertPhoto() {
+    if (!photo || photoBusy.current || exporting || converted) return;
+    photoBusy.current = true;
+    setDetecting(true);
+    setUploadError(null);
+    try {
+      const result = await conversion.detect();
+      const next = result.rings.map((points, i) => {
+        const id = nextParcelId.current++;
+        return createDetectedObject(id, points, result.support[i]);
+      });
+      setCandidates(next);
+      setInitialPointsMap(Object.fromEntries(next.map(({ id, pixel_points }) => [id, pixel_points])));
+      setActiveId(next[0]?.id ?? null);
+      setReferencePixel(next[0]?.pixel_points[0] ?? null);
+      setConverted(true);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Gagal mendeteksi batas bidang.");
+    } finally {
+      photoBusy.current = false;
+      setDetecting(false);
+    }
+  }
+
   function handleUpdateActivePoints(nextPoints: ImagePoint[]): string | null {
+    if (photoBusy.current) return "Tunggu hingga pemrosesan foto selesai.";
     if (!activeCandidate) return "Belum ada bidang aktif.";
-    const target = areaLocks[activeCandidate.id];
-    if (target !== undefined) {
-      const before = Math.abs(areaLockError(activeCandidate.pixel_points, scaleToUse, target));
-      const after = areaLockError(nextPoints, scaleToUse, target);
-      // A conflicting target may already be unmet. Allow manual corrections, but never worsen it.
-      if (Math.abs(after) > Math.max(before, AREA_LOCK_TOLERANCE_M2) + 1e-8) {
-        return `Luas ${activeIndexLabel} terkunci. Perubahan ditolak: selisih menjadi ${formatSignedDiffM2(after)} m². Buka kunci di Kalibrasi & CRS bila perlu.`;
-      }
-    }
-    if (topologyIndex && !createSnapGeometryCheck(topologyIndex, activeCandidate.pixel_points, activeCandidate.id)(nextPoints)) {
-      return "Perubahan membuka batas atau kontak bersama, atau menambah tumpang tindih. Penguncian luas menjaga topologi antarbidang.";
-    }
-    clearAdjustmentHistory();
-    setLastExport(null);
-    setCandidates((prev) =>
-      prev.map((item) =>
-        item.id === activeCandidate.id ? { ...item, pixel_points: nextPoints, pixel_area: computePixelArea(nextPoints) } : item
-      )
-    );
+    const pixel_area = computePixelArea(nextPoints);
+    const settings = calibration?.parcelId === activeCandidate.id && savedArea !== undefined
+      ? { ...areaSettings, calibration: { ...calibration, areaFactor: savedArea / pixel_area } } : areaSettings;
+    applyEditor({ ...editorSnapshot(), settings, candidates: candidates.map((item) =>
+      item.id === activeCandidate.id ? { ...item, pixel_points: nextPoints, pixel_area } : item) });
     return null;
   }
 
+  function createDetectedObject(id: number, pixel_points: ImagePoint[], confidence_score: number): DetectedObjectItem {
+    return { id, index: id, object_type: "land_parcel", confidence_score, pixel_points, pixel_area: computePixelArea(pixel_points),
+      area_sqm: 0, perimeter_m: 0, geojson: { type: "Polygon", coordinates: [[]] }, validation_status: "ready" };
+  }
+
   function handleAddPickedPolygon(result: ImagePoint[]): "added" | "duplicate" {
+    if (photoBusy.current) throw new Error("Tunggu hingga pemrosesan foto selesai.");
     const pts = openRing(result);
     if (!isPolygonValid(pts)) throw new Error("Bidang tidak membentuk poligon yang valid.");
     if (candidates.some((c) => {
@@ -302,61 +324,27 @@ export function App() {
     if (topologyIndex && !createSnapGeometryCheck(topologyIndex, [], null)(pts)) {
       throw new Error("Bidang baru bertumpang tindih. Sesuaikan batas terlebih dahulu saat penguncian luas aktif.");
     }
-    clearAdjustmentHistory();
     const nextId = nextParcelId.current++;
-    const areaPx = computePixelArea(pts);
-    const newItem: DetectedObjectItem = {
-      id: nextId,
-      index: nextId,
-      object_type: "land_parcel",
-      confidence_score: 0.95,
-      pixel_points: pts,
-      pixel_area: areaPx,
-      area_sqm: 0,
-      perimeter_m: 0,
-      geojson: { type: "Polygon", coordinates: [[]] },
-      validation_status: "ready",
-    };
-    setCandidates((prev) => [...prev, newItem]);
-    setLastExport(null);
-    setInitialPointsMap((prev) => ({
-      ...prev,
-      [nextId]: pts.map(([x, y]) => [x, y]),
-    }));
-    setActiveId(nextId);
-    if (!referencePixel) setReferencePixel(pts[0]);
+    const newItem = createDetectedObject(nextId, pts, 0.95);
+    applyEditor({ ...editorSnapshot(), candidates: [...candidates, newItem], activeId: nextId,
+      initialPoints: { ...initialPointsMap, [nextId]: pts }, referencePixel: referencePixel ?? pts[0] });
     return "added";
   }
 
   function handleDeleteActivePolygon() {
-    if (!activeCandidate) return;
+    if (!activeCandidate || photoBusy.current || exporting) return false;
+    if (locked && !window.confirm(`Luas ${activeIndexLabel} terkunci. Hapus bidang ini beserta luas tersimpannya?`)) return false;
     const removedId = activeCandidate.id;
     const remaining = candidates.filter((c) => c.id !== removedId);
-    setCandidates(remaining);
-    setLastExport(null);
-    clearAdjustmentHistory();
-    setAreaSettings((prev) => {
-      const areas = { ...prev.areas }, locks = { ...prev.locks };
-      delete areas[removedId];
-      delete locks[removedId];
-      return { ...prev, areas, locks };
-    });
-    setAreaDraftsById((prev) => {
-      const next = { ...prev };
-      delete next[removedId];
-      return next;
-    });
-    setLockDrafts((prev) => {
-      const next = { ...prev };
-      delete next[removedId];
-      return next;
-    });
-    setActiveId(remaining.length > 0 ? remaining[0].id : null);
-    if (exportSelection?.has(activeCandidate.id)) {
-      const updated = new Set(exportSelection);
-      updated.delete(activeCandidate.id);
-      setExportSelection(updated);
-    }
+    // Detach the deleted reference while keeping the image scale and the
+    // calculated areas of every surviving parcel unchanged.
+    const nextCalibration = calibration?.parcelId === removedId ? { ...calibration, parcelId: null } : calibration;
+    applyEditor({ candidates: remaining, activeId: remaining[0]?.id ?? null,
+      initialPoints: withoutParcel(initialPointsMap, removedId), attributes: withoutParcel(attributesById, removedId),
+      settings: { areas: withoutParcel(savedAreasById, removedId), locks: withoutParcel(areaLocks, removedId), calibration: nextCalibration },
+      areaDrafts: withoutParcel(areaDraftsById, removedId), lockDrafts: withoutParcel(lockDrafts, removedId),
+      exportSelection: exportSelection && new Set([...exportSelection].filter((id) => id !== removedId)), referencePixel });
+    return true;
   }
 
   async function handleExport(parcels: DetectedObjectItem[]) {
@@ -403,12 +391,6 @@ export function App() {
     }
   }
 
-  const pendingScale = adjustment?.settings.calibration?.scale ?? DEFAULT_SCALE_M_PER_PX;
-  const unmet = step !== "kalibrasi" && step !== "export" ? [] : (adjustment?.parcels ?? candidates).flatMap((parcel) => {
-    const target = (adjustment?.settings.locks ?? areaLocks)[parcel.id];
-    const diff = target === undefined ? 0 : areaLockError(parcel.pixel_points, adjustment ? pendingScale : scaleToUse, target);
-    return Math.abs(diff) > AREA_LOCK_TOLERANCE_M2 ? [`K${parcel.index}: ${formatSignedDiffM2(diff)} m²`] : [];
-  });
   const epsgNumber = projectedCrs.replace("EPSG:", "");
   return (
     <div className="app-shell">
@@ -431,7 +413,7 @@ export function App() {
               key={s.id}
               type="button"
               className={`step-btn ${step === s.id ? "active" : ""}`}
-              disabled={!!adjustment}
+              disabled={detecting || uploading || exporting}
               onClick={() => setStep(s.id)}
             >
               <span className="radio-dot" />
@@ -457,7 +439,7 @@ export function App() {
                     type="file"
                     accept=".png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp"
                     onChange={handleFileChange}
-                    disabled={uploading || exporting}
+                    disabled={uploading || exporting || detecting}
                     className="hidden-input"
                   />
                   <span className="primary-btn">
@@ -467,34 +449,46 @@ export function App() {
                 <span className="upload-hint">
                   Format didukung: PNG, JPG, JPEG, TIF, BMP, WEBP
                 </span>
+                {photo && <button type="button" className="primary-btn" disabled={uploading || detecting || exporting || converted}
+                  onClick={convertPhoto}>{detecting ? "Mendeteksi bidang…" : "Convert Foto"}</button>}
               </div>
 
               {uploadError && <div className="error-banner">{uploadError}</div>}
             </div>
 
-            {uploadResult && (
+            {photo && converted && (
               <div className="card" style={{ marginTop: 18 }}>
                 {candidates.length === 0 && <p className="muted-text">Tidak ada batas tertutup yang terdeteksi. Gunakan Pilih Bidang atau Klik Titik Manual.</p>}
-                <InteractivePolygonOverlay
-                  key={uploadResult.original_image_url}
-                  imageUrl={uploadResult.original_image_url}
-                  overlayImageUrl={uploadResult.overlay_image_url}
-                  imageWidth={uploadResult.image_width}
-                  imageHeight={uploadResult.image_height}
-                  candidates={candidates}
-                  activeId={activeCandidate?.id ?? null}
-                  onSelectActiveId={(id) => setActiveId(id)}
-                  points={activeCandidate?.pixel_points ?? EMPTY_POINTS}
-                  initialPoints={activeCandidate ? initialPointsMap[activeCandidate.id] ?? activeCandidate.pixel_points : EMPTY_POINTS}
-                  onChangePoints={handleUpdateActivePoints}
-                  onAddPolygon={handleAddPickedPolygon}
-                  areaLocked={locked}
-                  onDeletePolygon={handleDeleteActivePolygon}
-                  officialAreaM2={savedArea ?? null}
-                  metersPerPixel={calibratedScale}
-                  onNextStep={() => setStep("kalibrasi")}
-                  onExport={() => setStep("export")}
-                />
+                <fieldset className="photo-editor" disabled={detecting || uploading}>
+                  <InteractivePolygonOverlay
+                    key={photo.url}
+                    imageUrl={photo.url}
+                    imageWidth={photo.width}
+                    imageHeight={photo.height}
+                    onPick={async (point) => {
+                      const result = await conversion.detect(point, candidates.map((parcel) => parcel.pixel_points));
+                      if (!result.rings.length) throw new Error("Batas bidang tidak cukup jelas atau sudah ditambahkan. Coba titik lain atau gambar manual.");
+                      return result.rings[0];
+                    }}
+                    candidates={candidates}
+                    activeId={activeCandidate?.id ?? null}
+                    onSelectActiveId={(id) => setActiveId(id)}
+                    points={activeCandidate?.pixel_points ?? EMPTY_POINTS}
+                    initialPoints={activeCandidate ? initialPointsMap[activeCandidate.id] ?? activeCandidate.pixel_points : EMPTY_POINTS}
+                    onChangePoints={handleUpdateActivePoints}
+                    onAddPolygon={handleAddPickedPolygon}
+                    areaLocked={locked}
+                     onDeletePolygon={handleDeleteActivePolygon}
+                     canUndo={editorHistory.undo.length > 0}
+                     canRedo={editorHistory.redo.length > 0}
+                     onHistory={playEditorHistory}
+                    officialAreaM2={savedArea ?? null}
+                     areaFactor={calibration?.areaFactor ?? null}
+                     metersPerPixel={calibratedScale}
+                    onNextStep={() => setStep("kalibrasi")}
+                    onExport={() => setStep("export")}
+                  />
+                </fieldset>
               </div>
             )}
           </div>
@@ -546,17 +540,17 @@ export function App() {
                     <label className="field-label" htmlFor="official-area">Luas resmi {activeIndexLabel} (m²)</label>
                     <div className="parcel-area-form">
                       <div className="stepper-input-row">
-                        <input id="official-area" type="number" inputMode="decimal" step="0.01" min="0.01"
-                          className="form-input stepper-input" value={areaInput} required onChange={(e) => setAreaDraft(e.target.value)} />
+                         <input id="official-area" type="number" inputMode="decimal" step="any" min="0"
+                           className="form-input stepper-input" value={areaInput} required disabled={locked && lockRequested} onChange={(e) => setAreaDraft(e.target.value)} />
                         <button type="button" className="stepper-btn" aria-label="Kurangi luas 10 meter persegi"
-                          onClick={() => setAreaDraft(String(Math.max(1, Math.round((enteredArea - 10) * 100)) / 100))}>−</button>
+                           disabled={locked && lockRequested} onClick={() => setAreaDraft(String(Math.max(1, enteredArea - 10)))}>−</button>
                         <button type="button" className="stepper-btn" aria-label="Tambah luas 10 meter persegi"
-                          onClick={() => setAreaDraft(String(Math.round((enteredArea + 10) * 100) / 100))}>+</button>
+                           disabled={locked && lockRequested} onClick={() => setAreaDraft(String(enteredArea + 10))}>+</button>
                       </div>
                       <button type="submit" className="primary-btn" disabled={!canSaveArea}>Simpan Luas {activeIndexLabel}</button>
                     </div>
                     <label className="radio-option" style={{ marginTop: 12 }}>
-                      <input type="checkbox" checked={lockRequested} disabled={!!adjustment}
+                      <input type="checkbox" checked={lockRequested}
                         onChange={(e) => setLockDrafts((all) => ({ ...all, [activeCandidate.id]: e.target.checked }))} />
                       Kunci luas (berlaku setelah disimpan)
                     </label>
@@ -568,32 +562,22 @@ export function App() {
                   </p>
                   <div className="scale-readout">
                     Skala bersama: <strong>{scaleToUse.toFixed(5)} m/px</strong>
-                    {calibration ? <> · Skala acuan K{calibration.parcelIndex}: <strong>{calibration.scale.toFixed(5)} m/px</strong></>
-                      : " (bawaan, belum dikalibrasi)"}
+                     {calibrationParcel ? ` · Acuan K${calibrationParcel.index}` : calibration
+                       ? " · Skala terakhir dipertahankan; simpan luas untuk menetapkan acuan baru."
+                       : " (bawaan, belum dikalibrasi)"}
                   </div>
-                  <p className="caption-text">Tanpa kunci, penyimpanan luas menetapkan skala bersama. Saat kunci aktif, skala yang sama dipertahankan dan hanya batas bebas yang dapat disesuaikan.</p>
+                   <p className="caption-text">Luas resmi pertama menetapkan skala bersama. Luas resmi berikutnya dapat dibandingkan dengan hasil hitung. Kunci melindungi nilai yang tersimpan.</p>
                   <div className="area-lock-actions">
-                    <button type="button" className="secondary-btn" disabled={!!adjustment || uploading || exporting || !Object.keys(savedAreasById).some((id) => areaLocks[Number(id)] === undefined)}
+                     <button type="button" className="secondary-btn" disabled={uploading || exporting || !Object.keys(savedAreasById).some((id) => areaLocks[Number(id)] === undefined)}
                       onClick={() => setAllAreaLocks(true)}>Kunci semua luas tersimpan</button>
-                    <button type="button" className="secondary-btn" disabled={!!adjustment || uploading || exporting || !Object.keys(areaLocks).length}
+                     <button type="button" className="secondary-btn" disabled={uploading || exporting || !hasLocks}
                       onClick={() => setAllAreaLocks(false)}>Buka semua kunci</button>
-                    <button type="button" className="secondary-btn" disabled={!!adjustment || uploading || exporting || !adjustmentHistory.undo.length}
-                      onClick={() => playAdjustmentHistory("undo")}>Undo kalibrasi</button>
-                    <button type="button" className="secondary-btn" disabled={!!adjustment || uploading || exporting || !adjustmentHistory.redo.length}
-                      onClick={() => playAdjustmentHistory("redo")}>Redo kalibrasi</button>
+                     <button type="button" className="secondary-btn" disabled={!editorHistory.undo.length}
+                       onClick={() => playEditorHistory("undo")}>Undo</button>
+                     <button type="button" className="secondary-btn" disabled={!editorHistory.redo.length}
+                       onClick={() => playEditorHistory("redo")}>Redo</button>
                   </div>
                   {areaMessage && <p className="caption-text" role="status">{areaMessage}</p>}
-                  {unmet.length > 0 && <p className="area-lock-warning" role="alert">
-                    Target belum tercapai dalam toleransi {areaFormat.format(AREA_LOCK_TOLERANCE_M2)} m² tanpa melampaui batas perubahan bentuk atau merusak topologi. Selisih: {unmet.join(" · ")}.
-                  </p>}
-                  {adjustment && uploadResult && <div className="area-lock-preview">
-                    <AreaAdjustmentPreview imageUrl={uploadResult.original_image_url} width={uploadResult.image_width}
-                      height={uploadResult.image_height} original={candidates} proposed={adjustment.parcels} scale={pendingScale} />
-                    <div className="area-lock-actions">
-                      <button type="button" className="primary-btn" onClick={() => applyAdjustment(adjustment)}>Terapkan penyesuaian</button>
-                      <button type="button" className="secondary-btn" onClick={() => setAdjustment(null)}>Batalkan pratinjau</button>
-                    </div>
-                  </div>}
                 </section>
 
                 <section className="card">
@@ -669,10 +653,11 @@ export function App() {
                       <tbody>
                         {candidates.map((c) => {
                           const official = savedAreasById[c.id];
-                          const diff = official === undefined ? null : areaLockError(c.pixel_points, scaleToUse, official);
+                           const calculated = computePixelArea(c.pixel_points) * areaFactor;
+                           const diff = official === undefined ? null : calculated - official;
                           return <tr key={c.id}>
                             <td>{c.id === activeCandidate.id ? <strong>K{c.index}</strong> : `K${c.index}`}</td>
-                            <td className="text-right">{areaFormat.format(computePixelArea(c.pixel_points) * scaleToUse ** 2)}</td>
+                             <td className="text-right">{areaFormat.format(calculated)}</td>
                             <td className="text-right">{official === undefined ? "—" : areaFormat.format(official)}</td>
                             <td className="text-right">{diff === null ? "—" : formatSignedDiffM2(diff)}</td>
                             <td><AreaLockStatus locked={areaLocks[c.id] !== undefined} /></td>
@@ -687,7 +672,6 @@ export function App() {
                   <button
                     type="button"
                     className="primary-btn"
-                    disabled={!!adjustment}
                     onClick={() => setStep("export")}
                   >
                     Lanjut ke Export →
@@ -701,9 +685,6 @@ export function App() {
         {/* STEP 5: EXPORT DATA */}
         {step === "export" && (
           <div className="page-container">
-            {unmet.length > 0 && <p className="area-lock-warning" role="alert">
-              Ekspor memakai geometri aktual. Target luas terkunci yang belum tercapai: {unmet.join(" · ")}.
-            </p>}
             {!activeCandidate ? (
               <div className="card">
                 <h1 className="page-title">Export Data</h1>
@@ -742,7 +723,7 @@ export function App() {
                           <td>{areaFormat.format(estimatedArea)}</td>
                           <td>{savedArea === undefined ? "—" : areaFormat.format(savedArea)}</td>
                           <td>{areaDiff === null ? "—" : `${formatSignedDiffM2(areaDiff.diffM2)} m² (${formatPercentId(areaDiff.diffPercent)}%)`}</td>
-                          <td>{uploadResult?.original_filename ?? "—"}</td>
+                          <td>{photo?.file.name ?? "—"}</td>
                           <td>{scaleToUse.toFixed(4)}</td>
                           <td>{epsgNumber}</td>
                           <td>{useCustomAnchor ? "ANCHOR" : calibratedScale !== null ? "TERKALIBRASI" : "SKALA BAWAAN"}</td>
@@ -757,7 +738,7 @@ export function App() {
                     </table>
                   </div>
                   <p className="caption-text">
-                     CRS: <strong>{projectedCrs}</strong>. Ekspor memakai luas tersimpan jika ada, atau luas hasil hitung dari geometri.
+                     CRS: <strong>{projectedCrs}</strong>. Luas hasil hitung dan luas resmi tersimpan diekspor terpisah.
                   </p>
                 </section>
 

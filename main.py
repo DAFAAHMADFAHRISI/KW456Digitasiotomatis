@@ -9,7 +9,7 @@ from typing import List, Literal, Optional, Tuple
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, FiniteFloat
 from pyproj.exceptions import CRSError
@@ -89,7 +89,7 @@ class BatchParcelPayload(BaseModel):
     k_id: str = Field(pattern=r"^K[0-9]+$", max_length=20)
     pixel_points: List[Tuple[FiniteFloat, FiniteFloat]] = Field(min_length=3)
     attributes: BatchAttributes = Field(default_factory=BatchAttributes)
-    official_area_m2: Optional[FiniteFloat] = Field(default=None, ge=0.01)
+    official_area_m2: Optional[FiniteFloat] = Field(default=None, gt=0)
 
 
 class BatchExportPayload(BaseModel):
@@ -131,7 +131,10 @@ async def upload_and_detect(
             detail="Hanya file gambar yang didukung (.png, .jpg, .jpeg, .tif, .tiff, .bmp, .webp).",
         )
 
-    extracted = decode_direct_image(raw_bytes)
+    try:
+        extracted = decode_direct_image(raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     candidates, overlay_png = detect_land_parcels(extracted.image_bytes)
 
@@ -179,6 +182,18 @@ async def upload_and_detect(
         "overlay_image_url": f"/storage/uploads/{overlay_png_name}",
         "detected_objects": detected_payloads,
     }
+
+
+@app.post("/api/digitize/decode")
+def decode_tiff_for_browser(file: UploadFile = File(...)) -> Response:
+    """Decode TIFF variants that browser codecs cannot open, without storing uploads."""
+    if Path(file.filename or "").suffix.lower() not in {".tif", ".tiff"}:
+        raise HTTPException(status_code=400, detail="Hanya TIFF yang didukung oleh endpoint ini.")
+    try:
+        extracted = decode_direct_image(file.file.read(), formats=("TIFF",))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(content=extracted.image_bytes, media_type="image/png")
 
 
 @app.post("/api/export")

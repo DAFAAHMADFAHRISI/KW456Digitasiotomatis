@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type SyntheticEvent } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import { useDigitizingViewport } from "../hooks/useDigitizingViewport";
 import type { DetectedObjectItem } from "../types/geospatial";
 import {
@@ -7,14 +7,13 @@ import {
 } from "../utils/digitizingGeometry";
 import { createSnapGeometryCheck, createSnapIndex, snapEdge, snapPoint, type SnapIndicator } from "../utils/polygonSnapping";
 import {
-  computeAreaDiff, computeEdgeLengthsM, convertPixelAreaToM2, formatAreaM2, formatMeter,
+  computeAreaDiff, computeEdgeLengthsM, formatAreaM2, formatMeter,
   formatPercentId, formatScaleMPerPx, formatSignedDiffM2,
 } from "../utils/geospatialCalc";
 
 
 type EditMode = "move" | "add" | "delete" | "pick" | "draw";
 type AddResult = "added" | "duplicate";
-type History = { undo: ImagePoint[][]; redo: ImagePoint[][] };
 type PointerSample = { client: ImagePoint; noSnap: boolean };
 type GeometryDrag = { index: number; origin: ImagePoint; keepsTopology: (next: ImagePoint[]) => boolean };
 type Gesture = { id: number; start: ImagePoint; moved: boolean } & (
@@ -26,7 +25,7 @@ type Gesture = { id: number; start: ImagePoint; moved: boolean } & (
         
 interface InteractivePolygonOverlayProps {
   imageUrl: string;
-  overlayImageUrl?: string;
+  onPick: (point: ImagePoint) => Promise<ImagePoint[]>;
   imageWidth: number;
   imageHeight: number;
   candidates: DetectedObjectItem[];
@@ -38,9 +37,13 @@ interface InteractivePolygonOverlayProps {
   onChangePoints: (nextPoints: ImagePoint[]) => string | null;
   onAddPolygon: (pts: ImagePoint[]) => AddResult;
   areaLocked: boolean;
-  onDeletePolygon: () => void;
+  onDeletePolygon: () => boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  onHistory: (direction: "undo" | "redo") => void;
   officialAreaM2: number | null;
   metersPerPixel: number | null;
+  areaFactor: number | null;
   onNextStep: () => void;
   onExport: () => void;
 }
@@ -51,7 +54,6 @@ const PALETTES = [
   { stroke: "#7c3aed", fill: "rgba(124, 58, 237, 0.14)" },
   { stroke: "#c2410c", fill: "rgba(194, 65, 12, 0.14)" },
 ];
-const EMPTY_HISTORY: History = { undo: [], redo: [] };
 const DELETE_CURSOR = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" stroke="white" stroke-width="6" stroke-linecap="round"/><path d="M6 6l12 12M18 6L6 18" stroke="#dc2626" stroke-width="3" stroke-linecap="round"/></svg>')}") 12 12, crosshair`;
 const pointList = (points: ImagePoint[]) => points.map(([x, y]) => `${x},${y}`).join(" ");
 
@@ -107,8 +109,9 @@ const OtherParcels = memo(function OtherParcels({ candidates, activeId, unit }: 
 });
 
 export function InteractivePolygonOverlay({
-  imageUrl, overlayImageUrl, imageWidth, imageHeight, candidates, activeId, onSelectActiveId,
-  points, initialPoints, onChangePoints, onAddPolygon, areaLocked, onDeletePolygon, officialAreaM2, metersPerPixel, onNextStep, onExport,
+  imageUrl, onPick, imageWidth, imageHeight, candidates, activeId, onSelectActiveId,
+  points, initialPoints, onChangePoints, onAddPolygon, areaLocked, onDeletePolygon, canUndo, canRedo, onHistory,
+  officialAreaM2, metersPerPixel, areaFactor, onNextStep, onExport,
 }: InteractivePolygonOverlayProps) {
   const camera = useDigitizingViewport(imageWidth, imageHeight);
   const { viewportRef, zoomAt } = camera;
@@ -118,7 +121,6 @@ export function InteractivePolygonOverlay({
   const [draft, setDraft] = useState<ImagePoint[]>([]);
   const [redraw, setRedraw] = useState(false);
   const [draftRedo, setDraftRedo] = useState<ImagePoint[]>([]);
-  const [histories, setHistories] = useState<Record<number, History>>({});
   const [hover, setHover] = useState(-1);
   const [selectedVertex, setSelectedVertex] = useState(-1);
   const [preview, setPreview] = useState<ImagePoint[] | null>(null);
@@ -126,11 +128,8 @@ export function InteractivePolygonOverlay({
   const [hoverEdge, setHoverEdge] = useState(false);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [interaction, setInteraction] = useState<"pan" | "vertex" | "edge" | null>(null);
-  const [brightness, setBrightness] = useState(100);
-  const [contrast, setContrast] = useState(100);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [showDetectedOverlay, setShowDetectedOverlay] = useState(false);
   const [showCandidates, setShowCandidates] = useState(true);
   const [showFinalPolygon, setShowFinalPolygon] = useState(true);
   const [picking, setPicking] = useState(false);
@@ -138,7 +137,6 @@ export function InteractivePolygonOverlay({
   const gesture = useRef<Gesture | null>(null);
   const frame = useRef(0);
   const space = useRef(false);
-  const history = activeId === null ? EMPTY_HISTORY : histories[activeId] ?? EMPTY_HISTORY;
   const snapIndex = useMemo(() => createSnapIndex(candidates), [candidates]);
   const valid = useMemo(() => isPolygonValid(editMode === "draw" ? draft : points), [editMode, draft, points]);
   const displayPoints = editMode === "draw" ? draft : preview ?? points;
@@ -146,8 +144,9 @@ export function InteractivePolygonOverlay({
   const activeLabelPoint = useMemo(() => editMode !== "draw" && showFinalPolygon ? polygonLabelPoint(displayPoints) : null,
     [editMode, showFinalPolygon, displayPoints]);
   const displayPixelArea = useMemo(() => computePixelArea(displayPoints), [displayPoints]);
-  const diffInfo = editMode !== "draw" && officialAreaM2 !== null && metersPerPixel !== null
-    ? computeAreaDiff(convertPixelAreaToM2(displayPixelArea, metersPerPixel), officialAreaM2) : null;
+  const estimatedArea = areaFactor === null ? null : displayPixelArea * areaFactor;
+  const diffInfo = editMode !== "draw" && officialAreaM2 !== null && estimatedArea !== null
+    ? computeAreaDiff(estimatedArea, officialAreaM2) : null;
   const sideLengthsM = useMemo(() => editMode !== "draw" && metersPerPixel !== null
     ? computeEdgeLengthsM(displayPoints, metersPerPixel) : [], [editMode, metersPerPixel, displayPoints]);
   const unit = camera.scale ? 1 / camera.scale : 1;
@@ -251,22 +250,6 @@ export function InteractivePolygonOverlay({
     };
   }, [editMode, viewportRef]);
 
-  function handleImageLoad(e: SyntheticEvent<HTMLImageElement>) {
-    try {
-      const canvas = document.createElement("canvas");
-      canvas.width = canvas.height = 32;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      ctx.drawImage(e.currentTarget, 0, 0, 32, 32);
-      const { data } = ctx.getImageData(0, 0, 32, 32);
-      let luminance = 0;
-      for (let i = 0; i < data.length; i += 4) luminance += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-      if (luminance / (32 * 32) < 115) { setBrightness(155); setContrast(120); }
-    } catch {
-      // Ignore cross-origin canvas read errors.
-    }
-  }
-
   function commit(next: ImagePoint[]) {
     if (activeId === null) return false;
     if (next.length === points.length && next.every((p, i) => samePoint(p, points[i]))) return true;
@@ -276,7 +259,6 @@ export function InteractivePolygonOverlay({
     }
     const rejection = onChangePoints(next);
     if (rejection) { setError(rejection); setSavedMsg(null); return false; }
-    setHistories((all) => ({ ...all, [activeId]: { undo: [...history.undo.slice(1 - UI.historyLimit), points], redo: [] } }));
     setSavedMsg(null);
     setError(null);
     return true;
@@ -291,12 +273,8 @@ export function InteractivePolygonOverlay({
         setDraft([...draft, draftRedo[draftRedo.length - 1]]);
         setDraftRedo(draftRedo.slice(0, -1));
       }
-    } else if (activeId !== null && history[direction].length) {
-      const source = history[direction];
-      const other = direction === "undo" ? "redo" : "undo";
-      const rejection = onChangePoints(source[source.length - 1]);
-      if (rejection) { setError(rejection); setSavedMsg(null); return; }
-      setHistories((all) => ({ ...all, [activeId]: { [direction]: source.slice(0, -1), [other]: [...history[other], points] } as History }));
+    } else {
+      onHistory(direction);
       setSelectedVertex(-1);
     }
     setError(null);
@@ -357,15 +335,20 @@ export function InteractivePolygonOverlay({
   }
 
   function canRemoveVertex(index: number) {
-    if (index < 0 || points.length <= 3) return false;
+    if (index < 0 || points.length < 3) return false;
+    if (points.length === 3) return true;
     const cache = deletionValidity.current;
     if (!cache.has(index)) cache.set(index, isPolygonValid(points.filter((_, i) => i !== index)));
     return cache.get(index) ?? false;
   }
 
   function removeVertex(index: number) {
-    if (points.length <= 3) { setError("Poligon harus memiliki minimal tiga vertex."); return; }
+    if (points.length === 3) { deletePolygon(); return; }
     if (commit(points.filter((_, i) => i !== index))) setSelectedVertex(-1);
+  }
+
+  function deletePolygon() {
+    if (!picking && onDeletePolygon()) setMode("move");
   }
 
   async function pickParcel(pt: ImagePoint) {
@@ -376,9 +359,7 @@ export function InteractivePolygonOverlay({
     setError(null);
     setSavedMsg(null);
     try {
-      const { detectParcelFromClick } = await import("../utils/clientVision");
-      if (pickRequest.current !== request) return;
-      const result = await detectParcelFromClick(imageUrl, pt[0], pt[1], candidates.map((parcel) => parcel.pixel_points));
+      const result = await onPick(pt);
       if (pickRequest.current !== request) return;
       if (onAddPolygon(result) === "duplicate") setError("Bidang ini sudah ditambahkan. Klik bidang lain untuk melanjutkan.");
       else setSavedMsg("Bidang ditambahkan · klik bidang berikutnya");
@@ -542,11 +523,10 @@ export function InteractivePolygonOverlay({
 
   const stageStyle = { width: imageWidth * camera.scale, height: imageHeight * camera.scale,
     transform: `translate3d(${camera.x}px, ${camera.y}px, 0)` };
-  const filter = `brightness(${brightness}%) contrast(${contrast}%)`;
   const hints: Record<EditMode, string> = {
     move: "Seret vertex atau sisi poligon aktif untuk menyambungkannya ke bidang lain. Klik (+) untuk menambah vertex, atau klik kanan pada vertex untuk menghapusnya.",
     add: "Klik dekat sisi poligon untuk menambah vertex.",
-    delete: "Klik vertex yang disorot merah untuk menghapusnya. Poligon harus tetap memiliki minimal tiga vertex.",
+    delete: "Klik vertex yang disorot merah. Jika tersisa tiga vertex, bidang akan dihapus.",
     draw: `Klik sudut bidang (${draft.length} titik), lalu pilih Selesai Gambar.`,
     pick: picking ? "Mendeteksi bidang…" : "Klik bidang yang terlihat untuk memilihnya, atau klik area yang belum ditandai untuk mendeteksi bidang baru.",
   };
@@ -564,11 +544,8 @@ export function InteractivePolygonOverlay({
           <div className="legend-row" role="group" aria-label="Lapisan gambar">
             <span className="legend-label">Lapisan</span>
             <div className="legend-options">
-              <button type="button" className="legend-toggle" aria-pressed={showDetectedOverlay} onClick={() => setShowDetectedOverlay((v) => !v)}>
-                <span className="legend-swatch swatch-detected" aria-hidden="true" /> Batas terdeteksi
-              </button>
               <button type="button" className="legend-toggle" aria-pressed={showCandidates} onClick={() => setShowCandidates((v) => !v)}>
-                <span className="legend-swatch swatch-candidate" aria-hidden="true" /> Kontur kandidat
+                <span className="legend-swatch swatch-candidate" aria-hidden="true" /> Bidang lain
               </button>
               <button type="button" className="legend-toggle" aria-pressed={showFinalPolygon} onClick={() => setShowFinalPolygon((v) => !v)}>
                 <span className="legend-swatch swatch-final" aria-hidden="true" /> Poligon final
@@ -620,10 +597,10 @@ export function InteractivePolygonOverlay({
                 if (i >= 0) removeVertex(i);
               }}>
               <div className="svg-stage" style={stageStyle}>
-                <img src={showDetectedOverlay && overlayImageUrl ? overlayImageUrl : imageUrl} alt="Peta Bidang"
-                  className="stage-img" crossOrigin="anonymous" onLoad={handleImageLoad} draggable={false} style={{ filter }} />
-                {!!camera.scale && <svg className="stage-svg" viewBox={`0 0 ${imageWidth} ${imageHeight}`} preserveAspectRatio="none">
-                  {showCandidates && <OtherParcels candidates={candidates} activeId={editMode === "draw" && !redraw ? null : activeId} unit={unit} />}
+                 <img src={imageUrl} alt="Peta Bidang"
+                   className="stage-img" draggable={false} />
+                 {!!camera.scale && <svg className="stage-svg" viewBox={`0 0 ${imageWidth} ${imageHeight}`} preserveAspectRatio="none">
+                   {showCandidates && <OtherParcels candidates={candidates} activeId={editMode === "draw" && !redraw ? null : activeId} unit={unit} />}
                   {editMode === "move" && showFinalPolygon && !preview && points.length >= 3 && points.map(([x, y], i) => {
                     const [nx, ny] = points[(i + 1) % points.length];
                     return <line key={i} data-edge={i} x1={x} y1={y} x2={nx} y2={ny} stroke="transparent"
@@ -672,7 +649,7 @@ export function InteractivePolygonOverlay({
               <span className="control-label">Mode edit</span>
               <div className="radio-stack">
                 {([ ["move", "Geser vertex / sisi"], ["add", "Tambah vertex"], ["delete", "Hapus vertex"],
-                  ["pick", "Pilih bidang (klik kotak)"] ] as const).map(([mode, label]) => (
+                  ["pick", "Pilih bidang"] ] as const).map(([mode, label]) => (
                   <label key={mode} className="radio-option">
                     <input type="radio" name="editMode" checked={editMode === mode} disabled={activeId === null && (mode === "add" || mode === "delete")}
                       onChange={() => setMode(mode)} /> <span>{label}</span>
@@ -699,6 +676,10 @@ export function InteractivePolygonOverlay({
               </div>
             ) : (
               <div className="calibration-summary-box">
+                <div className="cal-summary-row">
+                  <span>Luas hasil hitung:</span>
+                  <strong>{estimatedArea === null ? "—" : `${formatAreaM2(estimatedArea)} m²`}</strong>
+                </div>
                 <div className="cal-summary-row">
                   <span>{areaLocked ? "Luas resmi (terkunci):" : "Luas resmi:"}</span>
                   <strong>{officialAreaM2 === null ? "—" : `${formatAreaM2(officialAreaM2)} m²`}</strong>
@@ -733,8 +714,8 @@ export function InteractivePolygonOverlay({
           </div>
           <div className="editor-controls-card">
             <div className="action-grid-2x2">
-              <button type="button" className="secondary-btn" onClick={() => playHistory("undo")} disabled={editMode === "draw" ? !draft.length : !history.undo.length}>Undo</button>
-              <button type="button" className="secondary-btn" onClick={() => playHistory("redo")} disabled={editMode === "draw" ? !draftRedo.length : !history.redo.length}>Redo</button>
+              <button type="button" className="secondary-btn" onClick={() => playHistory("undo")} disabled={picking || (editMode === "draw" ? !draft.length : !canUndo)}>Undo</button>
+              <button type="button" className="secondary-btn" onClick={() => playHistory("redo")} disabled={picking || (editMode === "draw" ? !draftRedo.length : !canRedo)}>Redo</button>
               <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => commit(initialPoints)}>Reset polygon</button>
               <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => {
                 const next = points.filter((point, i) => !i || Math.hypot(point[0] - points[i - 1][0], point[1] - points[i - 1][1]) >= 3);
@@ -742,8 +723,8 @@ export function InteractivePolygonOverlay({
                 if (commit(next)) setSelectedVertex(-1);
               }}>Perbaiki otomatis</button>
               <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => setMode("draw", true)}>Gambar ulang</button>
-              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw" || areaLocked}
-                title={areaLocked ? "Buka kunci luas sebelum menghapus bidang." : undefined} onClick={onDeletePolygon}>Hapus polygon</button>
+              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"}
+                onClick={deletePolygon}>Hapus Bidang</button>
             </div>
             <button type="button" className="primary-btn full-width" disabled={!valid || editMode === "draw" || picking} onClick={onNextStep}>
               Lanjut ke Kalibrasi &amp; CRS →

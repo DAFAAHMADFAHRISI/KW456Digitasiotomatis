@@ -11,6 +11,9 @@ body {
   height: 100vh;
 }
 
+.photo-editor { border: 0; min-width: 0; }
+.photo-editor:disabled { pointer-events: none; }
+
 .app-shell {
   display: grid;
   grid-template-columns: 270px 1fr;

@@ -3,7 +3,6 @@ import type {
   ExportPreviewResponse,
   ExportResponse,
   HealthResponse,
-  UploadDigitizeResponse,
 } from "../types/geospatial";
 import { parseDxfFileInBrowser } from "../utils/clientCad";
 import type { BrowserExportResult } from "../utils/browserExport";
@@ -32,42 +31,6 @@ export const apiClient = {
       }
     }
     return { status: "ok", mode: "browser" };
-  },
-
-  uploadAndDetect: async (
-    file: File,
-    metersPerPixel: number
-  ): Promise<UploadDigitizeResponse> => {
-    if (isLocalBackend()) {
-      try {
-        const formData = new FormData();
-        formData.append("file", file);
-        formData.append("meters_per_pixel", String(metersPerPixel));
-        const res = await fetch(`${API_BASE_URL}/api/digitize/upload`, {
-          method: "POST",
-          body: formData,
-        });
-        if (res.ok && isJsonResponse(res)) {
-          return res.json();
-        }
-        if (res.status !== 404 && res.status !== 405 && isJsonResponse(res)) {
-          const err = await res.json().catch(() => ({ detail: "Gagal memproses gambar." }));
-          throw new Error(err.detail || "Gagal memproses gambar.");
-        }
-      } catch (err) {
-        if (
-          err instanceof Error &&
-          err.message !== "Failed to fetch" &&
-          !err.message.includes("NetworkError")
-        ) {
-          throw err;
-        }
-      }
-    }
-
-    // Browser-side processing for Netlify / static hosting
-    const { detectImageInBrowser } = await import("../utils/clientVision");
-    return detectImageInBrowser(file, metersPerPixel);
   },
 
   exportData: async (payload: BatchExportPayload): Promise<ExportResponse> => {

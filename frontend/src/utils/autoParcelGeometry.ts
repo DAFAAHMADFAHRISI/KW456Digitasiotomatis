@@ -1,5 +1,6 @@
-import { computePixelArea, isPolygonValid, openRing, samePoint, type ImagePoint } from './digitizingGeometry';
+import { computePixelArea, isPolygonValid, openRing, projectPointToSegment, samePoint, type ImagePoint } from './digitizingGeometry';
 import { createSnapGeometryCheck, createSnapIndex } from './polygonSnapping';
+import { luminance } from './photoEnhancement';
 
 const MIN_COMPACTNESS = 0.055;
 const SPIKE_DEG = 20;
@@ -47,7 +48,7 @@ export function cleanAutoRing(input: ImagePoint[], epsilon: number, turnDeg: num
   // Min edge in working pixels; never scale this by the entire scan diagonal.
   const originalArea = computePixelArea(points);
   const span = Math.sqrt(originalArea);
-  const minEdge = Math.max(3, Math.min(9, 4 + span * 0.013));
+  const minEdge = Math.max(2, Math.min(5, 2 + span * 0.012));
   for (let pass = 0; pass < input.length && points.length > 3; pass++) {
     let candidate: ImagePoint[] | undefined;
     let best = Infinity;
@@ -58,13 +59,13 @@ export function cleanAutoRing(input: ImagePoint[], epsilon: number, turnDeg: num
       const turn = Math.atan2(Math.abs(ux * vy - uy * vx), ux * vx + uy * vy) * 180 / Math.PI;
       const error = Math.sqrt(distanceSq(b, a, c));
       const collinear = turn <= turnDeg && error <= Math.min(epsilon * 1.8, 0.45 + ac * 0.025);
-      const duplicate = Math.min(ab, bc) < minEdge && error <= minEdge * 0.85;
+      const duplicate = Math.min(ab, bc) < minEdge && error <= Math.min(0.85, epsilon * 0.55);
       const spike = turn > 180 - SPIKE_DEG && ac <= Math.max(4, Math.min(2.5 * epsilon, Math.min(ab, bc) * 0.29))
         && (Math.min(ab, bc) < span * 0.24 || ac < 0.14 * Math.min(ab, bc));
       const cost = spike ? -1 : error;
       if (!(spike || duplicate || collinear) || cost >= best) continue;
       const next = points.filter((_, j) => j !== i);
-      if (Math.abs(computePixelArea(next) - originalArea) > Math.max(12, originalArea * 0.08) || !usableAutoRing(next)) continue;
+      if (Math.abs(computePixelArea(next) - originalArea) > Math.max(2, originalArea * 0.004) || !usableAutoRing(next)) continue;
       best = cost;
       candidate = next;
     }
@@ -89,37 +90,95 @@ function tolerance(area: number) {
   return Math.max(1.25, Math.min(5, Math.sqrt(area) * 0.011)) * 1.025;
 }
 
-function validReduction(points: ImagePoint[], candidate: ImagePoint[], area: number, epsilon: number) {
-  return candidate.length < points.length && isPolygonValid(candidate) &&
-    Math.abs(computePixelArea(candidate) / area - 1) <= 0.025 &&
-    points.every((p) => candidate.some((a, i) => distanceSq(p, a, candidate[(i + 1) % candidate.length]) <= epsilon ** 2));
-}
-
-export function detectedTopologyCheck(points: ImagePoint[], neighbors: ImagePoint[][]) {
-  return neighbors.length ? createSnapGeometryCheck(
-    createSnapIndex(neighbors.map((pixel_points, id) => ({ id, pixel_points }))), points, null,
-  ) : () => true;
-}
-
-/** Simplify detected geometry without moving shared sides or junctions. */
-export function simplifyDetectedRing(raw: ImagePoint[], neighbors: ImagePoint[][] = []): ImagePoint[] {
-  const points = uniqueSamples(raw);
-  if (!isPolygonValid(points)) return points;
-  const area = computePixelArea(points);
-  const epsilon = tolerance(area);
-  const keepsTopology = detectedTopologyCheck(points, neighbors);
-  for (const factor of [1, 0.65, 0.4]) {
-    const budget = epsilon * factor;
-    const rdpRing = closedRdp(points, budget);
-    for (const candidate of [cleanAutoRing(rdpRing, budget, 8), rdpRing]) {
-      if (validReduction(points, candidate, area, budget) && keepsTopology(candidate)) return candidate;
+/** Align opposite edges only where both outlines trace the same continuous ink. */
+export function alignDetectedBorders(ring: ImagePoint[], neighbors: ReturnType<typeof createSnapIndex>, ink: Uint8Array, w: number) {
+  const radius = 4;
+  const preservesContacts = createSnapGeometryCheck(neighbors, ring, null);
+  let points = ring;
+  const matches: { i: number; j: number; start: ImagePoint; end: ImagePoint; span: number }[] = [];
+  for (let i = 0; i < ring.length; i++) {
+    const j = (i + 1) % points.length;
+    const a = points[i], b = points[j], len = length(a, b);
+    if (len < 10) continue;
+    const edges = neighbors.edges.search([
+      Math.min(a[0], b[0]) - radius, Math.min(a[1], b[1]) - radius,
+      Math.max(a[0], b[0]) + radius, Math.max(a[1], b[1]) + radius,
+    ]).features;
+    for (const { properties: { segment: [p, q] } } of edges) {
+      const edgeLength = length(p, q), ux = (q[0] - p[0]) / edgeLength, uy = (q[1] - p[1]) / edgeLength;
+      if ((b[0] - a[0]) * ux + (b[1] - a[1]) * uy > -0.99 * len) continue;
+      if ([a, b].some(([x, y]) => Math.abs((x - p[0]) * uy - (y - p[1]) * ux) > radius)) continue;
+      const along = ([x, y]: ImagePoint) => (x - p[0]) * ux + (y - p[1]) * uy;
+      const at = (t: number): ImagePoint => [p[0] + t * ux, p[1] + t * uy];
+      const start = Math.max(0, along(b)), end = Math.min(edgeLength, along(a));
+      if (end - start < Math.max(8, 0.55 * Math.min(len, edgeLength))) continue;
+      let supported = 0;
+      for (let k = 0; k < 12; k++) {
+        const anchor = at(start + (end - start) * (k + 0.5) / 12);
+        const other = projectPointToSegment(anchor, a, b)!.point;
+        const steps = Math.max(2, Math.ceil(length(anchor, other) * 2));
+        let foundInk = false, foundGap = false, twoStrokes = false;
+        for (let step = 0; step <= steps + 4; step++) {
+          // Scan a pixel beyond both estimates; the real stroke centre may
+          // lie just outside a simplified contour on a curved raster edge.
+          const t = (step - 2) / steps, x = Math.round(anchor[0] + (other[0] - anchor[0]) * t);
+          const y = Math.round(anchor[1] + (other[1] - anchor[1]) * t);
+          if (ink[y * w + x]) {
+            if (foundGap) twoStrokes = true;
+            foundInk = true;
+          } else if (foundInk) foundGap = true;
+        }
+        if (foundInk && !twoStrokes) supported++;
+      }
+      if (supported < 8) continue;
+      const project = (v: ImagePoint) => length(v, p) <= radius ? p : length(v, q) <= radius ? q : at(along(v));
+      matches.push({ i, j, start: project(a), end: project(b), span: end - start });
     }
   }
-  // If a shortcut crosses a protected boundary, still remove exact straight-line
-  // samples. This changes vertex count but not the geometric footprint.
-  const collinear = points.filter((p, i) => distanceSq(p,
-    points[(i + points.length - 1) % points.length], points[(i + 1) % points.length]) > 1e-16);
-  return collinear.length < points.length && isPolygonValid(collinear) && keepsTopology(collinear) ? collinear : points;
+  const updates = new Map<number, ImagePoint>();
+  for (const { i, j, start, end } of matches.sort((a, b) => b.span - a.span)) {
+    if (!updates.has(i)) updates.set(i, start);
+    if (!updates.has(j)) updates.set(j, end);
+  }
+  const allowed = (next: ImagePoint[]) => usableAutoRing(next) &&
+    Math.abs(computePixelArea(next) - computePixelArea(ring)) <= Math.max(3, computePixelArea(ring) * 0.025) && preservesContacts(next);
+  const all = ring.map((v, i) => updates.get(i) ?? v);
+  if (updates.size && allowed(all)) return all;
+  for (const { i, j, start, end } of matches) {
+    const next = points.map((v, k) => k === i ? start : k === j ? end : v);
+    if (allowed(next)) points = next;
+  }
+  return points;
+}
+
+export function removeRepairDoglegs(ring: ImagePoint[], band: number, maxGap: number) {
+  let points = ring;
+  const originalArea = computePixelArea(ring);
+  const tolerance = Math.min(4, band);
+  for (let i = 0; i < points.length && points.length > 3; i++) {
+    const previous = (i + points.length - 1) % points.length;
+    for (const count of [3, 2, 1]) {
+      if (points.length - count < 3) continue;
+      const end = (i + count) % points.length;
+      const chord = length(points[previous], points[end]);
+      if (chord < 24) continue;
+      const indices = Array.from({ length: count }, (_, j) => (i + j) % points.length);
+      if (length(points[i], points[indices[count - 1]]) > maxGap * 1.6) continue;
+      if (indices.some((j) => distanceSq(points[j], points[previous], points[end]) > tolerance ** 2)) continue;
+      const trimmed = points.filter((_, j) => !indices.includes(j));
+      // A stitched gap can zigzag by several pixels. Its local area budget
+      // comes from the removed chord and the maximum permitted deviation.
+      const areaBudget = Math.max(2, originalArea * 0.004, chord * tolerance * 0.45);
+      if (usableAutoRing(trimmed) && Math.abs(computePixelArea(trimmed) - originalArea) <= areaBudget) {
+        points = trimmed;
+        // A bridge can leave several nearby points; recheck the simplified
+        // neighborhood instead of skipping the point now at this index.
+        i = Math.max(-1, i - 2);
+        break;
+      }
+    }
+  }
+  return points;
 }
 
 export function simplifyAutoContour(raw: ImagePoint[]) {
@@ -127,10 +186,15 @@ export function simplifyAutoContour(raw: ImagePoint[]) {
   const area = computePixelArea(points);
   if (points.length < 3 || area < 25) return null;
   const epsilon = tolerance(area);
-  const turnDeg = 8;
-  for (const factor of [1, 0.65, 0.4]) {
+  const turnDeg = 12;
+  const perimeterPixels = perimeter(points);
+  for (const factor of [1.45, 1, 0.65, 0.4, 0.25]) {
     const ring = cleanAutoRing(closedRdp(points, epsilon * factor), epsilon, turnDeg);
-    if (ring.length) return { ring, epsilon, turnDeg };
+    // Raw contours follow interior pixel centres. Allow their raster bias,
+    // but back off if simplification changes the underlying face materially.
+    if (ring.length && Math.abs(computePixelArea(ring) - area) <= Math.max(area * 0.004, perimeterPixels * 0.48)) {
+      return { ring, epsilon };
+    }
   }
   return null;
 }
@@ -138,14 +202,24 @@ export function simplifyAutoContour(raw: ImagePoint[]) {
 // Robust edge fit: bin ink along each edge, then use median slope/intercept.
 // Discard poor longitudinal support, off-angle marks and implausible corner shifts.
 export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h: number, epsilon: number, band: number,
-  visible: Uint8Array = ink) {
+  visible: Uint8Array = ink, raster?: Uint8ClampedArray) {
+  function gray(x: number, y: number) {
+    const left = Math.max(0, Math.min(w - 2, Math.floor(x))), top = Math.max(0, Math.min(h - 2, Math.floor(y)));
+    const fx = Math.max(0, Math.min(1, x - left)), fy = Math.max(0, Math.min(1, y - top));
+    const read = (px: number, py: number) => {
+      const i = 4 * (py * w + px);
+      return luminance(raster![i], raster![i + 1], raster![i + 2]);
+    };
+    return (read(left, top) * (1 - fx) + read(left + 1, top) * fx) * (1 - fy) +
+      (read(left, top + 1) * (1 - fx) + read(left + 1, top + 1) * fx) * fy;
+  }
   const lines = ring.map((a, i) => {
     const b = ring[(i + 1) % ring.length];
     const len = length(a, b);
     if (len < 12) return null;
     const ux = (b[0] - a[0]) / len, uy = (b[1] - a[1]) / len;
     const samples: ImagePoint[] = [];
-    const bins = 12;
+    const bins = Math.max(12, Math.min(30, Math.ceil(len / 7)));
     for (let j = 0; j < bins; j++) {
       const s = len * (0.12 + 0.76 * (j + 0.5) / bins);
       const x = a[0] + ux * s, y = a[1] + uy * s;
@@ -161,10 +235,23 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
         let lo = k;
         while (lo > 0 && sorted[lo] - sorted[lo - 1] === 1) lo--;
         while (k + 1 < sorted.length && sorted[k + 1] - sorted[k] === 1) k++;
-        samples.push([s, (sorted[lo] + sorted[k]) / 2]);
+        let centre = (sorted[lo] + sorted[k]) / 2;
+        if (raster) {
+          const from = sorted[lo] - 1.5, to = sorted[k] + 1.5;
+          const read = (d: number) => gray(x - uy * d, y + ux * d);
+          const paper = Math.min(read(from), read(to));
+          let weight = 0, moment = 0;
+          for (let d = from; d <= to; d += 0.5) {
+            const dark = Math.max(0, paper - read(d));
+            weight += dark;
+            moment += dark * d;
+          }
+          if (weight >= 12 && Math.abs(moment / weight - centre) <= 0.85) centre = moment / weight;
+        }
+        samples.push([s, centre]);
       }
     }
-    if (samples.length < 6 || samples[samples.length - 1][0] - samples[0][0] < len * 0.45) return null;
+    if (samples.length < bins * 0.5 || samples[samples.length - 1][0] - samples[0][0] < len * 0.45) return null;
     const median = (v: number[]) => v.sort((a, b) => a - b)[Math.floor(v.length / 2)];
     const slopes = samples.flatMap(([s, d], i) => samples.slice(i + 1).filter(([t]) => t - s >= len * 0.22)
       .map(([t, e]) => (e - d) / (t - s)));
@@ -198,13 +285,13 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
     if (lines[i] && bevel > 7) continue;
     const det = a[0] * b[1] - a[1] * b[0];
     if (Math.abs(det) < 0.42) continue;
-    const p: ImagePoint = [Math.round((a[2] * b[1] - a[1] * b[2]) / det), Math.round((a[0] * b[2] - a[2] * b[0]) / det)];
+    const p: ImagePoint = [(a[2] * b[1] - a[1] * b[2]) / det, (a[0] * b[2] - a[2] * b[0]) / det];
     if (p[0] < 0 || p[0] >= w || p[1] < 0 || p[1] >= h ||
       Math.max(length(p, ring[i]), length(p, ring[j])) > Math.max(band * 2, bevel * 1.35) ||
       !hasEvidence(ring[i], p) || !hasEvidence(p, ring[j])) continue;
     const repaired = ring.flatMap((q, k) => k === i ? [p] : k === j ? [] : [q]);
     if (usableAutoRing(repaired) && Math.abs(computePixelArea(repaired) / computePixelArea(ring) - 1) <= 0.06) {
-      return restoreCorners(repaired, ink, w, h, epsilon, band, visible);
+      return restoreCorners(repaired, ink, w, h, epsilon, band, visible, raster);
     }
   }
   const next = ring.map((p, i): ImagePoint => {
@@ -212,9 +299,12 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
     if (!a || !b) return p;
     const det = a[0] * b[1] - a[1] * b[0];
     if (Math.abs(det) < 0.14) return p;
-    const x = Math.round((a[2] * b[1] - a[1] * b[2]) / det), y = Math.round((a[0] * b[2] - a[2] * b[0]) / det);
+    const x = (a[2] * b[1] - a[1] * b[2]) / det, y = (a[0] * b[2] - a[2] * b[0]) / det;
     const shift = Math.min(Math.max(band * 1.5, epsilon * 2.5), 0.4 * Math.min(length(p, ring[(i + ring.length - 1) % ring.length]), length(p, ring[(i + 1) % ring.length])));
     return x >= 0 && x < w && y >= 0 && y < h && Math.hypot(x - p[0], y - p[1]) <= shift ? [x, y] : p;
   });
-  return usableAutoRing(next) && Math.abs(computePixelArea(next) / computePixelArea(ring) - 1) <= 0.12 ? next : ring;
+  // Fitting moves the boundary from the inside of the ink to its centre.
+  // Bound the expected change by stroke width and perimeter, not only area.
+  const allowedChange = Math.min(computePixelArea(ring) * 0.17, perimeter(ring) * band * 0.75);
+  return usableAutoRing(next) && Math.abs(computePixelArea(next) - computePixelArea(ring)) <= allowedChange ? next : ring;
 }

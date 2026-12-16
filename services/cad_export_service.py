@@ -139,20 +139,27 @@ def export_parcel_batch(
                 parcel.pixel_points, meters_per_pixel, target_projected_crs,
                 anchor_x, anchor_y, reference_pixel,
             )
-            if not poly.is_valid or not math.isfinite(poly.area) or not poly.area:
+            points = parcel.pixel_points
+            origin_x, origin_y = points[0]
+            twice_pixel_area = math.fsum(
+                (x - origin_x) * (next_y - origin_y) - (y - origin_y) * (next_x - origin_x)
+                for (x, y), (next_x, next_y) in zip(points, points[1:] + points[:1])
+            )
+            area_m2 = abs(twice_pixel_area) / 2 * meters_per_pixel * meters_per_pixel
+            if not poly.is_valid or not math.isfinite(area_m2) or not area_m2 or not poly.area:
                 raise ValueError(f"Geometri {parcel.k_id} tidak valid.")
             attrs = {k: v.strip() for k, v in parcel.attributes.items() if v.strip()}
             if export_format == "shapefile":
                 for key, value in attrs.items():
                     if len(value.encode("utf-8")) > 254:
                         raise ValueError(f"{parcel.k_id}: atribut {key} melebihi batas Shapefile (254 byte). Gunakan GeoJSON atau GeoPackage.")
-            if parcel.official_area_m2 is not None and (not math.isfinite(parcel.official_area_m2) or parcel.official_area_m2 < 0.01):
+            if parcel.official_area_m2 is not None and (not math.isfinite(parcel.official_area_m2) or parcel.official_area_m2 <= 0):
                 raise ValueError(f"Luas resmi {parcel.k_id} tidak valid.")
             yield poly, {
                 **attrs, "id": parcel.k_id, "parcel_id": parcel.parcel_id,
                 "crs": target_projected_crs,
-                "luas_m2": round(poly.area, 2),
-                **({"luas_resmi_m2": round(parcel.official_area_m2, 2)} if parcel.official_area_m2 is not None else {}),
+                "luas_m2": area_m2,
+                **({"luas_resmi_m2": parcel.official_area_m2} if parcel.official_area_m2 is not None else {}),
             }
 
     output_dir.mkdir(parents=True, exist_ok=True)
