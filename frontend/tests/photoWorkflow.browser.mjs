@@ -4,6 +4,7 @@ import { mkdtemp, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import JSZip from 'jszip';
 
 const debuggerUrl = process.env.CHROME_DEBUG_URL ?? 'http://127.0.0.1:9331';
 const appUrl = process.env.DIGITASI_TEST_URL ?? 'http://127.0.0.1:5173';
@@ -13,6 +14,7 @@ const pending = new Map();
 const downloadDir = await mkdtemp(join(tmpdir(), 'parcel-browser-'));
 let sequence = 0;
 let dialogAction;
+const dialogs = [];
 socket.onmessage = ({ data }) => {
   const { id, result, error, method, params } = JSON.parse(data);
   if (id) {
@@ -24,10 +26,8 @@ socket.onmessage = ({ data }) => {
   if (method === 'Page.javascriptDialogOpening') {
     const action = dialogAction;
     dialogAction = undefined;
-    void send('Page.handleJavaScriptDialog', { accept: action === 'accept' }).then(() => {
-      assert.match(params.message, /luas.+terkunci/i);
-      assert.ok(action, 'unexpected dialog');
-    });
+    dialogs.push(params.message);
+    void send('Page.handleJavaScriptDialog', { accept: action === 'accept' });
   }
 };
 await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
@@ -70,7 +70,7 @@ const change = (selector, value) => evaluate((selector, value) => {
   input.dispatchEvent(new Event('change', { bubbles: true }));
 }, selector, value);
 const polygons = () => evaluate(() => [...document.querySelectorAll('.stage-svg polygon')].map((element) => ({
-  text: element.getAttribute('points'), size: element.points.numberOfItems,
+  id: element.dataset.parcel, text: element.getAttribute('points'), size: element.points.numberOfItems,
 })));
 const table = () => evaluate(() => Object.fromEntries([...document.querySelectorAll('.data-table tbody tr')].map((row) => {
   const [id, estimated, official, , lock] = [...row.cells].map((cell) => cell.textContent.trim());
@@ -78,6 +78,42 @@ const table = () => evaluate(() => Object.fromEntries([...document.querySelector
 })));
 const activeSelect = '.editor-controls-stack select';
 const move = (type, x, y, extra = {}) => send('Input.dispatchMouseEvent', { type, x, y, ...extra });
+const setMode = (name) => evaluate((name) => {
+  const mode = [...document.querySelectorAll('.radio-stack label')].find((label) => label.textContent.trim() === name);
+  mode.querySelector('input').click();
+}, name);
+
+async function parcelClick(id) {
+  const [x, y] = await evaluate((id) => {
+    const label = [...document.querySelectorAll('.editor-parcel-label')].find((label) => label.textContent === `K${id}`);
+    label.closest('.editor-canvas-card').scrollIntoView({ block: 'center' });
+    const point = new DOMPoint(label.x.baseVal.getItem(0).value, label.y.baseVal.getItem(0).value);
+    const { x, y } = point.matrixTransform(label.getScreenCTM());
+    return [x, y];
+  }, id);
+  await move('mousePressed', x, y, { button: 'left', clickCount: 1 });
+  await move('mouseReleased', x, y, { button: 'left', clickCount: 1 });
+}
+
+async function imageClick(x, y) {
+  const [clientX, clientY] = await evaluate((x, y) => {
+    const svg = document.querySelector('.stage-svg');
+    svg.closest('.editor-canvas-card').scrollIntoView({ block: 'center' });
+    const point = new DOMPoint(x, y).matrixTransform(svg.getScreenCTM());
+    return [point.x, point.y];
+  }, x, y);
+  await move('mousePressed', clientX, clientY, { button: 'left', clickCount: 1 });
+  await move('mouseReleased', clientX, clientY, { button: 'left', clickCount: 1 });
+}
+
+async function drawRectangle(x, y, width, height) {
+  await button('Klik Titik Manual');
+  await imageClick(x, y);
+  await imageClick(x + width, y);
+  await imageClick(x + width, y + height);
+  await imageClick(x, y + height);
+  await button('Selesai Gambar');
+}
 async function vertexClick(index) {
   const [x, y] = await evaluate((index) => {
     const active = document.querySelector('.stage-svg polygon:not(.editor-parcel)');
@@ -89,8 +125,8 @@ async function vertexClick(index) {
   await move('mouseReleased', x, y, { button: 'right', clickCount: 1 });
 }
 
-async function upload(faint) {
-  await evaluate(async (faint) => {
+async function choosePhoto(faint, shared = false) {
+  await evaluate(async (faint, shared) => {
     const canvas = document.createElement('canvas');
     canvas.width = 600; canvas.height = 380;
     const context = canvas.getContext('2d');
@@ -98,8 +134,17 @@ async function upload(faint) {
     context.fillRect(0, 0, 600, 380);
     context.strokeStyle = faint ? '#dedede' : '#242424';
     context.lineWidth = 3;
-    context.strokeRect(50.5, 52.5, 120, 100);
-    context.strokeRect(224.5, 52.5, 121, 90);
+    if (shared) {
+      context.strokeStyle = '#dfcc65';
+      context.lineWidth = 5;
+      context.strokeRect(90.25, 65.75, 188, 140);
+      context.beginPath(); context.moveTo(190.25, 65.75); context.lineTo(190.25, 205.75); context.stroke();
+      context.strokeStyle = '#242424';
+      context.lineWidth = 3;
+    } else {
+      context.strokeRect(50.5, 52.5, 120, 100);
+      context.strokeRect(224.5, 52.5, 121, 90);
+    }
     context.beginPath();
     context.moveTo(417.5, 56.5); context.lineTo(535.5, 72.5); context.lineTo(444.5, 173.5); context.closePath();
     context.stroke();
@@ -108,34 +153,92 @@ async function upload(faint) {
     context.beginPath();
     context.moveTo(400, 243); context.lineTo(530, 243); context.lineTo(530, 328); context.lineTo(420, 328);
     context.stroke();
-    const file = new File([await new Promise((resolve) => canvas.toBlob(resolve))], faint ? 'peta-pudar.png' : 'peta-jelas.png', { type: 'image/png' });
+    const name = shared ? 'peta-bersebelahan.png' : faint ? 'peta-pudar.png' : 'peta-jelas.png';
+    const file = new File([await new Promise((resolve) => canvas.toBlob(resolve))], name, { type: 'image/png' });
     window.originalPhoto = await file.arrayBuffer();
     const transfer = new DataTransfer();
     transfer.items.add(file);
     const input = document.querySelector('input[type=file]');
     input.files = transfer.files;
     input.dispatchEvent(new Event('change', { bubbles: true }));
-  }, faint);
-  await until(() => evaluate(() => [...document.querySelectorAll('button')].some((b) => b.textContent === 'Convert Foto' && !b.disabled)), 'processing upload');
-  assert.equal(await evaluate(() => /Kualitas foto|Auto Enhance|Reset Pengaturan/i.test(document.body.innerText)), false);
-  await button('Convert Foto');
+  }, faint, shared);
+}
+
+async function checkUpload(faint, shared = false) {
   await until(() => evaluate(() => document.querySelector('.stage-img')?.naturalWidth), 'loading editor raster');
+  assert.equal(await evaluate(() => /Convert Foto|Memproses foto|Mendeteksi bidang…|Reset Pengaturan/i.test(document.body.innerText)), false);
   assert.equal(await evaluate(() => [...document.querySelectorAll('.stage-svg text')].some((node) => node.textContent === '?')), false);
   assert.deepEqual((await polygons()).map(({ size }) => size).sort(), [3, 4, 4]);
-  assert.equal(await evaluate(async () => {
+  assert.deepEqual(Object.keys(await table()), ['K1', 'K2', 'K3']);
+  assert.ok(Object.values(await table()).every(({ estimated }) => estimated > 0));
+  if (!shared) assert.equal(await evaluate(async () => {
     const uploaded = new Uint8Array(window.originalPhoto);
     const displayed = new Uint8Array(await fetch(document.querySelector('.stage-img').src).then((response) => response.arrayBuffer()));
     return uploaded.length === displayed.length && uploaded.every((value, i) => displayed[i] === value);
   }), !faint);
 }
 
+async function upload(faint) {
+  await choosePhoto(faint);
+  await checkUpload(faint);
+}
+
 try {
   await send('Page.enable');
   await send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir });
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 950, deviceScaleFactor: 1, mobile: false });
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${() => {
+    window.photoRequests = [];
+    window.Worker = class extends Worker {
+      postMessage(message) {
+        if (!this.name && message.type === 'load') this.name = message.file.name;
+        if (this.name) window.photoRequests.push([this.name, message.type]);
+        if (window.failPhotoOnce && message.type === 'load') {
+          window.failPhotoOnce = false;
+          queueMicrotask(() => this.onmessage({ data: { id: message.id, error: 'Kegagalan uji decoding.' } }));
+          return;
+        }
+        if (this.name === window.holdDetection && message.type === 'detect') {
+          window.heldWorker = this;
+          return;
+        }
+        super.postMessage(message);
+      }
+      terminate() {
+        if (this === window.heldWorker) window.heldWorkerTerminated = true;
+        super.terminate();
+      }
+    };
+  }})()` });
   await send('Page.navigate', { url: appUrl });
   await until(() => evaluate(() => document.querySelector('input[type=file]') !== null), 'starting app');
+  await evaluate(() => { window.holdDetection = 'peta-jelas.png'; });
+  await choosePhoto(false);
+  await until(() => evaluate(() => !!window.heldWorker && document.querySelector('[role=status]')?.textContent === 'Mendeteksi bidang…'), 'waiting during first detection');
+  assert.equal(await evaluate(() => document.querySelector('input[type=file]').disabled), false);
   await upload(true);
+  assert.equal(await evaluate(() => window.heldWorkerTerminated), true);
+  assert.deepEqual(await evaluate(() => window.photoRequests), [
+    ['peta-jelas.png', 'load'], ['peta-jelas.png', 'detect'], ['peta-pudar.png', 'load'], ['peta-pudar.png', 'detect'],
+  ]);
+
+  await evaluate(() => { window.failPhotoOnce = true; window.holdDetection = null; });
+  await choosePhoto(true);
+  await until(() => evaluate(() => document.querySelector('[role=alert]')?.textContent?.includes('peta-pudar.png')), 'showing upload error');
+  assert.equal(await evaluate(() => !!document.querySelector('[role=status], .stage-img')), false);
+  await button('Coba Lagi');
+  await checkUpload(true);
+  assert.deepEqual(await evaluate(() => window.photoRequests.slice(-3)), [
+    ['peta-pudar.png', 'load'], ['peta-pudar.png', 'load'], ['peta-pudar.png', 'detect'],
+  ]);
+
+  await setMode('Hapus bidang');
+  await parcelClick(3);
+  assert.deepEqual(Object.keys(await table()), ['K1', 'K2']);
+  assert.equal(await evaluate((selector) => document.querySelector(selector).value, activeSelect), '1');
+  assert.equal(dialogs.length, 0);
+  await button('Undo');
+  await setMode('Geser vertex / sisi');
 
   await vertexClick(0);
   assert.deepEqual((await polygons()).map(({ size }) => size).sort(), [3, 3, 4]);
@@ -145,8 +248,12 @@ try {
   assert.equal((await polygons()).length, 3);
   await button('Undo');
   assert.deepEqual((await polygons()).map(({ size }) => size).sort(), [3, 4, 4]);
-  await change(activeSelect, '3');
+  await setMode('Pilih bidang');
+  await parcelClick(3);
+  assert.equal(await evaluate((selector) => document.querySelector(selector).value, activeSelect), '3');
   await button('Hapus Bidang');
+  assert.deepEqual(Object.keys(await table()), ['K1', 'K2']);
+  assert.equal(dialogs.length, 0);
   await button('Kalibrasi & CRS');
   assert.deepEqual(Object.keys(await table()), ['K1', 'K2']);
 
@@ -154,6 +261,14 @@ try {
   await button('Simpan Luas K1');
   const unlocked = await table();
   assert.ok(Math.abs(unlocked.K2.estimated - 1089) < 5);
+  await button('Digitasi Otomatis');
+  await setMode('Hapus bidang');
+  dialogAction = 'dismiss';
+  await parcelClick(1);
+  assert.match(dialogs.at(-1), /K1 adalah acuan kalibrasi/);
+  assert.doesNotMatch(dialogs.at(-1), /terkunci/);
+  assert.deepEqual(await table(), unlocked);
+  await button('Kalibrasi & CRS');
   await change('#calibration-parcel', '2');
   await change('#official-area', '1095.1234');
   await button('Simpan Luas K2');
@@ -201,11 +316,14 @@ try {
   await change(activeSelect, '1');
   dialogAction = 'dismiss';
   await button('Hapus Bidang');
+  assert.match(dialogs.at(-1), /Luas K1 terkunci/);
   assert.equal((await polygons()).length, 2);
   dialogAction = 'accept';
   await button('Hapus Bidang');
+  assert.equal(await evaluate(() => document.body.innerText.includes('Acuan kalibrasi dihapus')), true);
   await button('Kalibrasi & CRS');
   assert.deepEqual(await table(), { K2: locked.K2 });
+  assert.equal(await evaluate(() => !![...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Tetapkan K2 sebagai acuan')), true);
   await button('Digitasi Otomatis');
   await button('Undo');
   assert.equal((await polygons()).length, 2);
@@ -215,26 +333,53 @@ try {
   await button('Export Data');
   await change('#export-format', 'geojson');
   await button('Unduh pilihan');
-  async function readExport(extension) {
-    const output = join(downloadDir, `hasil_digitasi.${extension}`);
+  async function readExport(suffix, stem = 'hasil_digitasi') {
+    const output = join(downloadDir, `${stem}${suffix}`);
     await until(async () => {
       const failure = await evaluate(() => document.querySelector('.error-banner')?.textContent);
       if (failure) throw new Error(failure);
       return stat(output).catch(() => null);
-    }, `downloading ${extension}`);
-    return readFile(output, 'utf8');
+    }, `downloading ${suffix}`);
+    return readFile(output);
   }
-  const { features } = JSON.parse(await readExport('geojson'));
+  const { features } = JSON.parse(await readExport('.geojson'));
   assert.equal(features.length, 1);
   assert.equal(features[0].properties.id, 'K2');
   assert.equal(features[0].properties.luas_resmi_m2, 1095.1234);
   assert.ok(Math.abs(features[0].properties.luas_m2 - 1089) < 5);
   await change('#export-format', 'dxf');
   await button('Unduh pilihan');
-  const dxf = await readExport('dxf');
+  const dxf = (await readExport('.dxf')).toString('utf8');
   assert.match(dxf, /PARCEL_K2/);
   assert.doesNotMatch(dxf, /PARCEL_K1|PARCEL_K3/);
   assert.match(dxf, /luas_resmi_m2: 1095\.1234/);
+  await change('#export-format', 'shapefile');
+  await button('Unduh pilihan');
+  const archive = await JSZip.loadAsync(await readExport('_shp.zip'));
+  const [tableFile] = archive.file(/\.dbf$/i);
+  const dbf = await tableFile.async('nodebuffer');
+  assert.equal(dbf.readUInt32LE(4), 1);
+  const firstRecord = dbf.subarray(dbf.readUInt16LE(8)).toString('ascii');
+  assert.match(firstRecord, /K2/);
+  assert.doesNotMatch(firstRecord, /K1|K3/);
+  if (process.env.DIGITASI_TEST_BACKEND) {
+    await change('#export-format', 'geopackage');
+    await button('Unduh pilihan');
+    assert.equal((await readExport('.gpkg')).subarray(0, 15).toString(), 'SQLite format 3');
+    const { DatabaseSync } = await import('node:sqlite');
+    const geopackage = new DatabaseSync(join(downloadDir, 'hasil_digitasi.gpkg'), { readOnly: true });
+    try {
+      const { table_name } = geopackage.prepare("SELECT table_name FROM gpkg_contents WHERE data_type = 'features'").get();
+      const parcels = geopackage.prepare(`SELECT id FROM "${table_name.replaceAll('"', '""')}"`).all();
+      assert.deepEqual(parcels.map(({ id }) => id), ['K2']);
+    } finally {
+      geopackage.close();
+    }
+  }
+  await button('Kalibrasi & CRS');
+  await button('Tetapkan K2 sebagai acuan');
+  assert.equal((await table()).K2.estimated, 1095.12);
+  assert.equal(await evaluate(() => document.querySelector('.scale-readout').textContent.includes('Acuan K2')), true);
   await button('Digitasi Otomatis');
   await upload(false);
   await button('Kalibrasi & CRS');
@@ -271,19 +416,176 @@ try {
   assert.deepEqual(await polygons(), priorEdit);
   dialogAction = 'accept';
   await vertexClick(0);
+  assert.match(dialogs.at(-1), /Luas K3 terkunci/);
   assert.equal((await polygons()).length, 2);
   await button('Undo');
   await button('Kalibrasi & CRS');
   assert.deepEqual(await table(), finalAreas);
   console.log(`Chrome workflow passed. K2: ${unlocked.K2.estimated} m²; GeoJSON: ${features[0].properties.luas_m2} m².`);
+
+  await button('Digitasi Otomatis');
+  await choosePhoto(false, true);
+  await checkUpload(false, true);
+  const original = Object.fromEntries((await polygons()).map(({ id, text }) => [id, text]));
+  assert.equal(original['1'].split(' ').filter((point) => original['2'].split(' ').includes(point)).length, 2, JSON.stringify(original));
+  const sharedAreas = await table();
+  await change(activeSelect, '1');
+  await setMode('Tambah vertex');
+  for (const index of [0, 1, 2, 3]) {
+    const [x, y] = await evaluate((index) => {
+      const ring = document.querySelector('.stage-svg polygon[data-parcel="1"]');
+      ring.closest('.editor-canvas-card').scrollIntoView({ block: 'center' });
+      const a = ring.points.getItem(index * 2);
+      const b = ring.points.getItem((index * 2 + 1) % ring.points.numberOfItems);
+      const { x, y } = new DOMPoint((a.x + b.x) / 2, (a.y + b.y) / 2).matrixTransform(ring.getScreenCTM());
+      return [x, y];
+    }, index);
+    await move('mousePressed', x, y, { button: 'left', clickCount: 1 });
+    await move('mouseReleased', x, y, { button: 'left', clickCount: 1 });
+  }
+  const manyVertices = (await polygons()).find(({ id }) => id === '1');
+  assert.equal(manyVertices.size, 8);
+  await change(activeSelect, '2');
+  await setMode('Hapus bidang');
+  await parcelClick(1);
+  assert.deepEqual(await table(), { K2: sharedAreas.K2, K3: sharedAreas.K3 });
+  assert.equal(await evaluate((selector) => document.querySelector(selector).value, activeSelect), '2');
+  assert.equal((await polygons()).find(({ id }) => id === '2').text, original['2']);
+  await button('Undo');
+  assert.deepEqual((await polygons()).find(({ id }) => id === '1'), manyVertices);
+  await button('Redo');
+  assert.equal((await polygons()).some(({ id }) => id === '1'), false);
+  console.log('Chrome automatic upload, retry, superseded request, direct removal, and shared boundary passed.');
+
+  await upload(false);
+  await drawRectangle(52, 196, 68, 44);
+  const fourIds = ['K1', 'K2', 'K3', 'K4'];
+  assert.deepEqual(Object.keys(await table()), fourIds);
+  const oldK2 = (await polygons()).find(({ id }) => id === '2');
+
+  await button('Kalibrasi & CRS');
+  await change('#calibration-parcel', '1');
+  await change('#official-area', '1200');
+  await toggleLock(); await button('Simpan Luas K1');
+  await change('#calibration-parcel', '2');
+  await change('#official-area', '999.125');
+  await toggleLock(); await button('Simpan Luas K2');
+  const beforeReuse = await table();
+  await button('Export Data');
+  const ownerInput = 'input[placeholder="Contoh: maman"]';
+  const owner = () => evaluate((selector) => document.querySelector(selector).value, ownerInput);
+  await change(ownerInput, 'Pemilik lama K2');
+  await evaluate(() => document.querySelectorAll('.export-parcel-list input')[2].click());
+
+  await button('Digitasi Otomatis');
+  dialogAction = 'accept';
+  await button('Hapus Bidang');
+  await drawRectangle(244, 205, 73, 44);
+  const newK2 = (await polygons()).find(({ id }) => id === '2');
+  assert.notEqual(newK2.text, oldK2.text);
+  assert.deepEqual((await polygons()).map(({ id }) => `K${id}`).sort(), fourIds);
+  const afterReuse = await table();
+  assert.deepEqual(Object.keys(afterReuse), fourIds);
+  for (const id of ['K1', 'K3', 'K4']) assert.deepEqual(afterReuse[id], beforeReuse[id]);
+  assert.equal(afterReuse.K2.official, '—');
+  assert.equal(afterReuse.K2.lock, '🔓 Tidak terkunci');
+  assert.notEqual(afterReuse.K2.estimated, beforeReuse.K2.estimated);
+  assert.deepEqual(await evaluate(() => [...document.querySelectorAll('.stage-svg .editor-vertex text')]
+    .map((el) => el.textContent).filter((text) => text.startsWith('K2-'))), ['K2-1', 'K2-2', 'K2-3', 'K2-4']);
+
+  await button('Export Data');
+  assert.equal(await owner(), '');
+  assert.equal(await evaluate(() => document.querySelectorAll('.export-parcel-list input')[1].checked), false);
+  await change(ownerInput, 'Pemilik baru K2');
+  await change('#export-format', 'geojson');
+  await change('#export-filename', 'nomor_dipakai_ulang');
+  await button('Unduh semua bidang');
+  const exported = JSON.parse(await readExport('.geojson', 'nomor_dipakai_ulang')).features;
+  assert.deepEqual(exported.map(({ properties }) => properties.id), fourIds);
+  assert.equal(exported[1].properties.parcel_id, 2);
+  assert.equal(exported[1].properties.nama_pemilik, 'Pemilik baru K2');
+  assert.equal(exported[1].properties.luas_resmi_m2, undefined);
+
+  await button('Digitasi Otomatis');
+  await button('Undo');
+  assert.deepEqual(Object.keys(await table()), ['K1', 'K3', 'K4']);
+  await button('Undo');
+  assert.deepEqual((await polygons()).find(({ id }) => id === '2'), oldK2);
+  assert.deepEqual(await table(), beforeReuse);
+  await button('Export Data');
+  assert.equal(await owner(), 'Pemilik lama K2');
+  assert.equal(await evaluate(() => document.querySelectorAll('.export-parcel-list input')[1].checked), true);
+  await button('Digitasi Otomatis');
+  await button('Redo');
+  await button('Redo');
+  assert.deepEqual((await polygons()).find(({ id }) => id === '2'), newK2);
+  assert.deepEqual(await table(), afterReuse);
+  await button('Export Data');
+  assert.equal(await owner(), 'Pemilik baru K2');
+  await button('Digitasi Otomatis');
+
+  await setMode('Hapus bidang');
+  dialogAction = 'accept';
+  await parcelClick(1);
+  assert.equal((await table()).K2.estimated, afterReuse.K2.estimated);
+  await drawRectangle(86, 303, 62, 38);
+  assert.deepEqual(Object.keys(await table()), fourIds);
+  assert.equal((await table()).K1.official, '—');
+  assert.equal((await table()).K2.estimated, afterReuse.K2.estimated);
+  assert.equal(await evaluate(() => document.body.innerText.includes('Acuan kalibrasi dihapus')), true);
+  const dialogCount = dialogs.length;
+  await button('Hapus Bidang');
+  assert.equal(dialogs.length, dialogCount, 'the replacement K1 is not the calibration reference');
+  await setMode('Hapus bidang');
+  for (const id of [2, 3, 4]) await parcelClick(id);
+  assert.deepEqual(await table(), {});
+  await button('Pilih Bidang');
+  await imageClick(110, 98);
+  await until(async () => Object.keys(await table()).join() === 'K1', 'restoring numbering through click detection');
+  assert.deepEqual(await table(), { K1: { estimated: 750, official: '—', lock: '🔓 Tidak terkunci' } });
+  assert.deepEqual(await evaluate(() => [...document.querySelectorAll('.stage-svg .editor-vertex text')]
+    .map((el) => el.textContent)), ['K1-1', 'K1-2', 'K1-3', 'K1-4']);
+  await button('Kalibrasi & CRS');
+  assert.match(await evaluate(() => document.querySelector('.scale-readout').textContent), /belum dikalibrasi/);
+  await change('#official-area', '2000');
+  await button('Simpan Luas K1');
+  await button('Digitasi Otomatis');
+  dialogAction = 'accept';
+  await button('Hapus Bidang');
+  assert.match(dialogs.at(-1), /Kalibrasi direset/);
+  assert.deepEqual(await table(), {});
+  await button('Undo');
+  assert.equal((await table()).K1.estimated, 2000);
+  await button('Redo');
+  assert.deepEqual(await table(), {});
+
+  for (const x of [135, 241, 350]) {
+    await drawRectangle(x, 211, 64, 40);
+    assert.deepEqual(Object.keys(await table()), ['K1']);
+    assert.equal((await table()).K1.official, '—');
+    await button('Hapus Bidang');
+    assert.deepEqual(await table(), {});
+  }
+  await drawRectangle(135, 211, 64, 40);
+  await drawRectangle(241, 211, 64, 40);
+  await drawRectangle(350, 211, 64, 40);
+  await drawRectangle(460, 211, 64, 40);
+  assert.deepEqual(Object.keys(await table()), fourIds);
+  await upload(false);
+  assert.deepEqual((await polygons()).map(({ id }) => Number(id)).sort(), [1, 2, 3]);
+  assert.equal(await evaluate(() => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Undo').disabled), true);
+  console.log('Chrome parcel numbering passed: gap reuse, full reset, metadata and calibration isolation, history, labels, and export.');
+
   if (process.env.DIGITASI_TEST_RASTER) {
     await button('Digitasi Otomatis');
+    const previousUrl = await evaluate(() => document.querySelector('.stage-img')?.src);
     const { root } = await send('DOM.getDocument');
     const { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type=file]' });
     await send('DOM.setFileInputFiles', { nodeId, files: [resolve(process.env.DIGITASI_TEST_RASTER)] });
-    await until(() => evaluate(() => [...document.querySelectorAll('button')].some((b) => b.textContent === 'Convert Foto' && !b.disabled)), 'processing additional fixture');
-    await button('Convert Foto');
-    await until(() => evaluate(() => document.querySelector('.stage-img')?.naturalWidth), 'loading additional fixture');
+    await until(() => evaluate((previousUrl) => {
+      const image = document.querySelector('.stage-img');
+      return image?.naturalWidth && image.src !== previousUrl;
+    }, previousUrl), 'loading additional fixture');
     console.log('Additional raster vertices:', (await polygons()).map(({ size }) => size).sort((a, b) => a - b));
   }
 } finally {
