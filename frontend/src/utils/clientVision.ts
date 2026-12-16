@@ -1,31 +1,13 @@
-import { Mask } from 'image-js';
-import type { DetectedObjectItem, GeoJSONGeometry, UploadDigitizeResponse } from '../types/geospatial';
-import { cleanAutoRing, detectedTopologyCheck, perimeter, restoreCorners, simplifyAutoContour, simplifyDetectedRing, usableAutoRing } from './autoParcelGeometry';
-import { computePixelArea, isDuplicateParcel, type ImagePoint } from './digitizingGeometry';
-import { bridgeDashes, closeMask, components, prepareParcelMasks, squareMorph, unionMasks } from './parcelMasks';
+import { alignDetectedBorders, perimeter, removeRepairDoglegs, restoreCorners, simplifyAutoContour } from './autoParcelGeometry';
+import { bounds, closestEdge, computePixelArea, type ImagePoint } from './digitizingGeometry';
+import { bridgeDashes, closeMask, components, prepareParcelMasks, squareMorph, traceContour, unionMasks } from './parcelMasks';
+import type { PhotoScan } from './photoEnhancement';
+import { createSnapGeometryCheck, createSnapIndex } from './polygonSnapping';
 
-const MAX_DIM = 1100;
-interface Candidate { points: ImagePoint[]; area: number; score: number; tier: number }
-
-async function readScan(url: string) {
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.crossOrigin = 'anonymous';
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('Gagal membaca file gambar.'));
-    el.src = url;
-  });
-  const originalWidth = img.naturalWidth, originalHeight = img.naturalHeight;
-  const scale = Math.min(1, MAX_DIM / Math.max(originalWidth, originalHeight));
-  const w = Math.max(1, Math.round(originalWidth * scale)), h = Math.max(1, Math.round(originalHeight * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, w, h);
-  ctx.drawImage(img, 0, 0, w, h);
-  return { data: ctx.getImageData(0, 0, w, h).data, w, h, originalWidth, originalHeight };
+interface Candidate { points: ImagePoint[]; score: number; coverage: number; pixelArea: number }
+export interface PhotoDetection {
+  rings: ImagePoint[][];
+  support: number[];
 }
 
 function contains(ring: ImagePoint[], [x, y]: ImagePoint) {
@@ -37,169 +19,149 @@ function contains(ring: ImagePoint[], [x, y]: ImagePoint) {
   return inside;
 }
 
-function support(ring: ImagePoint[], evidence: Uint8Array, w: number) {
+function support(ring: ImagePoint[], evidence: Uint8Array, w: number, radius = 0) {
+  const h = evidence.length / w;
   const edges = ring.map(([ax, ay], i) => {
     const [bx, by] = ring[(i + 1) % ring.length], len = Math.hypot(bx - ax, by - ay);
-    const n = Math.max(5, Math.ceil(len / 5));
-    let hits = 0;
+    const nx = (ay - by) / len, ny = (bx - ax) / len;
+    const n = Math.max(5, Math.ceil(len));
+    let hits = 0, run = 0, longestGap = 0;
     for (let j = 0; j < n; j++) {
       const t = (j + 0.5) / n;
-      hits += evidence[Math.round(ay + (by - ay) * t) * w + Math.round(ax + (bx - ax) * t)];
+      let found = false;
+      for (let d = -radius; d <= radius && !found; d++) {
+        const x = Math.round(ax + (bx - ax) * t + nx * d), y = Math.round(ay + (by - ay) * t + ny * d);
+        found = x >= 0 && x < w && y >= 0 && y < h && evidence[y * w + x] !== 0;
+      }
+      if (found) {
+        hits++;
+        run = 0;
+      } else longestGap = Math.max(longestGap, ++run);
     }
-    return [hits / n, len];
+    return { fraction: hits / n, len, gap: longestGap * len / n };
   });
-  return { mean: edges.reduce((a, [s, l]) => a + s * l, 0) / perimeter(ring),
-    min: Math.min(...edges.filter(([, l]) => l >= 12).map(([s]) => s), 1) };
+  const total = perimeter(ring);
+  const supportedLength = (minSpan: number) => edges.filter(({ len, fraction }) => len >= minSpan && fraction >= 0.72)
+    .reduce((sum, { len }) => sum + len, 0) / total;
+  const corners = ring.filter(([x, y], i) => {
+    const a = ring[(i + ring.length - 1) % ring.length], b = ring[(i + 1) % ring.length];
+    const ux = x - a[0], uy = y - a[1], vx = b[0] - x, vy = b[1] - y;
+    return Math.min(edges[i].len, edges[(i + ring.length - 1) % ring.length].len) >= Math.max(7, total * 0.08) &&
+      Math.atan2(Math.abs(ux * vy - uy * vx), ux * vx + uy * vy) >= Math.PI / 5;
+  }).length;
+  return { mean: edges.reduce((a, edge) => a + edge.fraction * edge.len, 0) / total,
+    min: Math.min(...edges.filter(({ len }) => len >= 5).map(({ fraction }) => fraction), 1),
+    parcelShape: supportedLength(Math.max(12, total * 0.055)) >= 0.60 &&
+      (corners >= 2 || supportedLength(Math.max(14, total * 0.12)) >= 0.45),
+    gap: Math.max(...edges.map(({ gap }) => gap)) };
 }
 
-function detectScan(data: Uint8ClampedArray, w: number, h: number, seed?: ImagePoint, existingRings: ImagePoint[][] = []) {
-  const { highlight, ink, thick, hasHighlight } = prepareParcelMasks(data, w, h);
+function toOriginal([x, y]: ImagePoint, { w, h, originalWidth, originalHeight }: PhotoScan): ImagePoint {
+  const up = (v: number, from: number, to: number) => Math.max(0, Math.min(to - 1, (v + 0.5) * to / from - 0.5));
+  return [up(x, w, originalWidth), up(y, h, originalHeight)];
+}
+
+export function createParcelDetector(scan: PhotoScan, originalData = scan.data) {
+  const { data, w, h } = scan;
   const size = w * h, short = Math.min(w, h);
-  const band = Math.min(9, Math.max(4, Math.round(short * 0.012)));
-  const darkNear = squareMorph(ink, w, h, band, true);
-  const yellowNear = squareMorph(highlight, w, h, band, true);
-  const visibleNear = unionMasks(yellowNear, darkNear);
-  const mixed = unionMasks(bridgeDashes(highlight, w, h, 15), bridgeDashes(thick, w, h, 15));
-  const nudge = Math.max(2, Math.round(short * 0.006));
-  const minArea = seed ? 45 : Math.max(85, size * 0.0035);
-  const candidates: Candidate[] = [];
+  const { highlight, ink } = prepareParcelMasks(data, w, h, originalData);
+  const barrier = unionMasks(ink, highlight);
+  const hasHighlight = highlight.some(Boolean);
+  const band = Math.max(3, Math.min(8, Math.round(short * 0.012)));
+  const near = squareMorph(barrier, w, h, Math.max(2, Math.floor(band / 2)), true);
+  const yellowNear = hasHighlight ? squareMorph(highlight, w, h, band, true) : highlight;
+  const maxGap = Math.max(7, Math.min(18, Math.round(short * 0.04)));
+  let extracted: Candidate[] | undefined;
 
-  function inspect(barrier: Uint8Array, tier: number, repair: number) {
-    for (const c of components(barrier, w, h, 0, (count, cw, ch, edge) => !edge && count >= minArea && count <= size * 0.90 && cw >= 7 && ch >= 7)) {
-      if (seed && (seed[0] < c.minX - band || seed[0] > c.maxX + band || seed[1] < c.minY - band || seed[1] > c.maxY + band)) continue;
-      // Pad crop before closing. Fill disconnected interior labels without following their edges.
-      const pad = nudge + 1, cw = c.width + pad * 2, ch = c.height + pad * 2;
-      const padded = new Uint8Array(cw * ch);
-      for (let y = 0; y < c.height; y++) padded.set(c.mask.subarray(y * c.width, (y + 1) * c.width), (y + pad) * cw + pad);
-      const smooth = closeMask(padded, cw, ch, nudge);
-      const mask = new Mask(cw, ch);
-      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) if (smooth[y * cw + x]) mask.setBit(x, y, 1);
-      const raw: ImagePoint[] = mask.getExternalContour().map(({ column, row }) => [column + c.minX - pad, row + c.minY - pad]);
-      const geometry = simplifyAutoContour(raw);
-      if (!geometry) continue;
-      const { ring, epsilon, turnDeg } = geometry;
-      const initialYellow = hasHighlight ? support(ring, yellowNear, w).mean : 0;
-      // A highlighter can sit several pixels inside the black line. First fit
-      // the clean guide; then snap to actual ink only where it supports the edge.
-      const guided = initialYellow >= 0.52 ? restoreCorners(ring, highlight, w, h, epsilon, band, visibleNear) : ring;
-      const snapped = restoreCorners(guided, ink, w, h, epsilon, band, visibleNear);
-      let points = cleanAutoRing(snapped, epsilon, turnDeg);
-      if (!points.length) points = ring;
-      if (existingRings.length && usableAutoRing(raw) && !detectedTopologyCheck(raw, existingRings)(points)) {
-        // Try safe shortcuts on the raw boundary instead of returning every contour pixel.
-        points = simplifyDetectedRing(raw, existingRings);
+  function extractFaces() {
+    const candidates: Candidate[] = [];
+
+    function inspect(mask: Uint8Array, repairedPass: boolean) {
+      for (const part of components(mask, w, h, 0, (count, cw, ch, edge) => !edge && count >= 45 && count <= size * 0.92 && cw >= 7 && ch >= 7)) {
+        const pad = 3, cw = part.width + pad * 2, ch = part.height + pad * 2;
+        const crop = new Uint8Array(cw * ch);
+        for (let y = 0; y < part.height; y++) crop.set(part.mask.subarray(y * part.width, (y + 1) * part.width), (y + pad) * cw + pad);
+        const smooth = closeMask(crop, cw, ch, 2);
+        const raw = traceContour(smooth, cw).map(([x, y]): ImagePoint => [x + part.minX - pad, y + part.minY - pad]);
+        const geometry = simplifyAutoContour(raw);
+        if (!geometry) continue;
+        const { ring, epsilon } = geometry;
+        // Fit all faces back to the centre of the same original-width stroke.
+        // Use yellow as the guide only when most of this face is highlighted.
+        const guided = hasHighlight && support(ring, yellowNear, w).mean >= 0.68;
+        const fitMask = guided ? highlight : ink;
+        const fitted = restoreCorners(ring, fitMask, w, h, epsilon, band, near, guided ? undefined : data);
+        const initialSupport = support(fitted, barrier, w, 2);
+        const cleaned = repairedPass && initialSupport.parcelShape && initialSupport.gap >= 4
+          ? removeRepairDoglegs(fitted, band, maxGap) : fitted;
+        const points = cleaned !== fitted ? restoreCorners(cleaned, fitMask, w, h, epsilon, band, near, guided ? undefined : data) : fitted;
+        const pixelArea = computePixelArea(points);
+        if (pixelArea < 45) continue;
+        // Check the centreline against real ink in a narrow normal band. Wide
+        // dilation (used for fitting only) can connect unrelated text and gaps.
+        const visible = points === fitted ? initialSupport : support(points, barrier, w, 2);
+        if (visible.mean < (repairedPass ? 0.88 : 0.85) || visible.min < 0.60 || visible.gap > maxGap + 2 ||
+            !visible.parcelShape || part.pixels / pixelArea < 0.42 ||
+            points.some(([x, y]) => x <= 0 || y <= 0 || x >= w - 1 || y >= h - 1)) continue;
+        const yellow = hasHighlight ? support(points, yellowNear, w).mean : 0;
+        candidates.push({ points, pixelArea, coverage: visible.mean,
+          score: visible.mean + visible.min * 0.25 + yellow * 0.35 - Number(repairedPass) * 0.06 });
       }
-      if (seed && !contains(points, seed)) continue;
-      const area = computePixelArea(points);
-      if (area < minArea || area > size * 0.93) continue;
-      const visible = support(points, visibleNear, w);
-      const yellow = hasHighlight ? support(points, yellowNear, w) : { mean: 0, min: 0 };
-      if (visible.mean < 0.62 || visible.min < 0.17) continue;
-      if (tier <= 1 && yellow.mean < 0.45) continue;
-      // Favor real continuous support and larger enclosing loops, not text slivers.
-      const score = (82 * visible.mean + 28 * visible.min + 125 * yellow.mean + 60 * yellow.min + 27 * Math.sqrt(area / size) - 2.6 * repair)
-        * Math.pow(area / size, 0.14);
-      candidates.push({ points, area, score, tier });
     }
+
+    inspect(barrier, false);
+    // Try local closing and directional bridges only when they add to the mask.
+    // Support is always checked against pre-repair pixels, never the bridges.
+    const repaired = closeMask(bridgeDashes(barrier, w, h, maxGap), w, h, 1);
+    if (repaired.some((value, i) => value && !barrier[i])) inspect(repaired, true);
+    return candidates;
   }
 
-  if (hasHighlight) {
-    // Try the least invasive repair first. Long directional bridges across an
-    // already-closed corner can bevel it instead of filling a real dash gap.
-    for (const r of [0, 1, 2, 4, 7]) {
-      inspect(closeMask(highlight, w, h, r), 0, r);
-      if (candidates.some((c) => c.area >= size * 0.025)) break;
-    }
-    if (!candidates.some((c) => c.area >= size * 0.025)) {
-      const yellow = bridgeDashes(highlight, w, h, 14);
-      for (const r of [1, 3, 6]) inspect(closeMask(yellow, w, h, r), 0, r + 3);
-      for (const r of [1, 3, 6]) inspect(closeMask(mixed, w, h, r), 1, r + 3);
-    }
-  }
-  if (!candidates.some((c) => c.tier <= 1)) {
-    for (const [base, tier] of [[thick, 2], [unionMasks(ink, highlight), 3]] as const) {
-      for (const r of [0, 1, 2, 4, 7]) {
-        inspect(closeMask(base, w, h, r), tier, r);
-        if (candidates.length) break;
+  function detect(seed?: ImagePoint, existing: ImagePoint[][] = []): PhotoDetection {
+    extracted ??= extractFaces();
+    const minArea = Math.max(85, size * 0.00045);
+    const candidates = extracted.filter(({ pixelArea }) => pixelArea >= (seed ? 45 : minArea));
+    // Prefer supported faces bounded by internal separators over an enclosing
+    // face. Resolve remaining conflicts by confidence and reject real overlap.
+    const enclosures = new Set(candidates.filter((outer) => candidates.some((inner) =>
+      inner.pixelArea < 0.89 * outer.pixelArea &&
+      inner.points.every((p) => contains(outer.points, p) || closestEdge(outer.points, p)!.distance <= 3))));
+    candidates.sort((a, b) => Number(enclosures.has(a)) - Number(enclosures.has(b)) || b.score - a.score);
+    const accepted: Candidate[] = [];
+    const working = ([x, y]: ImagePoint): ImagePoint => [
+      (x + 0.5) * w / scan.originalWidth - 0.5,
+      (y + 0.5) * h / scan.originalHeight - 0.5,
+    ];
+    const originalNeighbors = createSnapIndex(existing.map((pixel_points, id) => ({ id, pixel_points })));
+    const workingExisting = existing.map((ring) => ring.map(working));
+    for (const candidate of candidates) {
+      const ring = candidate.points;
+      // A click inside an unsplit outline cannot override other supported
+      // faces that demonstrate it is a merged result.
+      if (seed && (enclosures.has(candidate) || !contains(ring, seed))) continue;
+      const neighbors = [...workingExisting, ...accepted.map(({ points }) => points)];
+      const index = createSnapIndex(neighbors.map((pixel_points, id) => ({ id, pixel_points })));
+      const points = neighbors.length ? alignDetectedBorders(ring, index, barrier, w) : ring;
+      if (support(points, barrier, w, 2).mean < 0.85 || !createSnapGeometryCheck(index, [], null)(points) ||
+          (existing.length && !createSnapGeometryCheck(originalNeighbors, [], null)(points.map((p) => toOriginal(p, scan))))) {
+        continue;
       }
-      if (candidates.length) break;
-      const bridged = bridgeDashes(base, w, h, 15);
-      for (const r of [1, 3, 6]) inspect(closeMask(bridged, w, h, r), tier, r + 3);
-      if (candidates.length) break;
+      accepted.push({ ...candidate, points });
+      if (seed) break;
     }
-  }
-  candidates.sort((a, b) => b.score - a.score);
-  const accepted: Candidate[] = [];
-  for (const c of candidates) {
-    if (c.score < candidates[0].score * 0.63) break;
-    if (!accepted.some((other) => isDuplicateParcel(c.points, other.points))) accepted.push(c);
-    if (seed && accepted.length) break;
-  }
-  return accepted;
-}
 
-function toOriginal(points: ImagePoint[], scan: Awaited<ReturnType<typeof readScan>>) {
-  const { w, h, originalWidth, originalHeight } = scan;
-  return points.map(([x, y]): ImagePoint => [
-    Math.max(0, Math.min(originalWidth - 1, Math.round((x + 0.5) * originalWidth / w - 0.5))),
-    Math.max(0, Math.min(originalHeight - 1, Math.round((y + 0.5) * originalHeight / h - 0.5))),
-  ]);
-}
-
-export async function detectParcelFromClick(imageUrl: string, clickX: number, clickY: number,
-  existingRings: ImagePoint[][] = []): Promise<ImagePoint[]> {
-  const scan = await readScan(imageUrl);
-  const toWorking = ([x, y]: ImagePoint): ImagePoint => [
-    (x + 0.5) * scan.w / scan.originalWidth - 0.5,
-    (y + 0.5) * scan.h / scan.originalHeight - 0.5,
-  ];
-  const seed = toWorking([clickX, clickY]);
-  const result = detectScan(scan.data, scan.w, scan.h, seed, existingRings.map((ring) => ring.map(toWorking)))[0];
-  const original = result ? toOriginal(result.points, scan) : [];
-  const points = simplifyDetectedRing(original, existingRings);
-  if (!usableAutoRing(points) || !contains(points, [clickX, clickY])) {
-    throw new Error('Tidak ditemukan batas bidang tertutup yang valid. Klik di bagian dalam bidang atau gambar manual.');
-  }
-  return points;
-}
-
-function pixelsToGeojson(pts: ImagePoint[], metersPerPixel: number): GeoJSONGeometry {
-  const originLon = 106.826, originLat = -6.175;
-  const degLat = 1 / 111320, degLon = degLat / Math.abs(Math.cos(originLat * Math.PI / 180));
-  const ring = pts.map(([px, py]) => [
-    Number((originLon + px * metersPerPixel * degLon).toFixed(7)),
-    Number((originLat - py * metersPerPixel * degLat).toFixed(7)),
-  ]);
-  ring.push(ring[0]);
-  return { type: 'Polygon', coordinates: [ring] };
-}
-
-export async function detectImageInBrowser(file: File, metersPerPixel: number): Promise<UploadDigitizeResponse> {
-  const imageUrl = URL.createObjectURL(file);
-  try {
-    const scan = await readScan(imageUrl);
-    const rings = detectScan(scan.data, scan.w, scan.h).map((c) => toOriginal(c.points, scan)).filter(usableAutoRing);
-    for (let i = 0; i < rings.length; i++) {
-      rings[i] = simplifyDetectedRing(rings[i], rings.filter((_, j) => i !== j));
-    }
-    const detected: DetectedObjectItem[] = rings.map((points, idx) => {
-      const area = computePixelArea(points);
-      return {
-        id: idx + 1, index: idx + 1, object_type: 'land_parcel', confidence_score: 0.94,
-        pixel_points: points, pixel_area: area,
-        area_sqm: Number((area * metersPerPixel ** 2).toFixed(2)),
-        perimeter_m: Number((perimeter(points) * metersPerPixel).toFixed(2)),
-        geojson: pixelsToGeojson(points, metersPerPixel), validation_status: 'ready',
-      };
+    if (!seed) accepted.sort((a, b) => {
+      const [ax, ay] = bounds(a.points), [bx, by] = bounds(b.points);
+      return ax - bx || ay - by;
     });
     return {
-      file_id: 1, job_id: 1, job_code: 'BROWSER-LOCAL', original_filename: file.name,
-      total_pages: 1, selected_page: 1, source_mode: 'browser_canvas',
-      image_width: scan.originalWidth, image_height: scan.originalHeight,
-      original_image_url: imageUrl, overlay_image_url: imageUrl, detected_objects: detected,
+      rings: accepted.map(({ points }) => points.map((p) => toOriginal(p, scan))),
+      support: accepted.map(({ coverage }) => coverage),
     };
-  } catch (error) {
-    URL.revokeObjectURL(imageUrl);
-    throw error;
   }
+
+  return (point?: ImagePoint, existing?: ImagePoint[][]) => detect(point && [
+    (point[0] + 0.5) * w / scan.originalWidth - 0.5,
+    (point[1] + 0.5) * h / scan.originalHeight - 0.5,
+  ], existing);
 }

@@ -3,7 +3,7 @@
 Aplikasi web **Kantah Sampang — Digitasi Bidang Tanah** untuk mendeteksi garis batas bidang tanah (garis kuning maupun garis tinta hitam tebal) secara otomatis dari file gambar peta (`.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.bmp`, `.webp`), mengedit poligon secara interaktif, mengkalibrasi skala & CRS (bawaan **Sampang, Jawa Timur — `EPSG:23836`**), serta mengekspornya ke format GIS/CAD (`.geojson`, Shapefile `.zip`, `.gpkg`, `.dxf`) **tanpa memerlukan database**.
 
 Aplikasi ini mendukung dua mode jalan:
-- **Server Lokal (FastAPI + Python):** Menggunakan pemrosesan gambar `NumPy + SciPy + Pillow + Shapely` serta ekspor penuh ke GeoJSON, Shapefile (`.zip`), GeoPackage (`.gpkg`), dan DXF (`.dxf`).
+- **Server Lokal (FastAPI + Python):** Convert Foto berjalan di browser. Server menyediakan dekode cadangan TIFF, deteksi untuk klien lama `/api/digitize/upload`, dan ekspor penuh ke GeoJSON, Shapefile (`.zip`), GeoPackage (`.gpkg`), dan DXF (`.dxf`).
 - **Hosting Statis (Netlify):** Deteksi dan ekspor GeoJSON, Shapefile, serta DXF berjalan di browser. Pilihan GeoPackage menghasilkan GeoJSON dan menampilkan keterangan karena pembuatan `.gpkg` memerlukan backend Python.
 
 ---
@@ -42,7 +42,7 @@ KW4Digitasiotomatis/
         │   ├── ExportPreviewLayout.tsx        # Layout pratinjau file .dxf / .dwg hasil ekspor dengan latar belakang transparan
         │   └── MapViewer.tsx                  # Komponen viewer peta berbasis Leaflet
         └── utils/
-            ├── clientVision.ts          # Algoritma deteksi poligon berbasis Canvas/JS murni untuk mode browser statis (Netlify)
+            ├── clientVision.ts          # Deteksi poligon dari raster hasil preprocessing di browser
             └── clientCad.ts             # Generator & parser file DXF langsung di browser untuk mode statis (Netlify)
 ```
 
@@ -52,13 +52,14 @@ KW4Digitasiotomatis/
 
 1. **Digitasi Otomatis & Polygon Editor**:
    - Pengguna mengunggah gambar peta bidang tanah (`.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.bmp`, `.webp`).
-   - Sistem mendeteksi **1 poligon terbaik** (garis batas kuning maupun garis tinta hitam paling tebal).
-    - Gunakan **scroll** pada editor untuk zoom ke kursor. Drag area kosong pada mode **Geser vertex**, atau gunakan **Space + drag** / tombol tengah di semua mode. Gambar pembanding mengikuti tampilan editor.
-    - Geser vertex lewat hitbox 12 px. Cincin hijau berarti vertex menempel persis ke vertex bidang lain dalam toleransi 10 px. Tahan **Alt** untuk melewati snapping. **Undo / Redo** tersedia per bidang dalam editor.
+   - Saat diunggah, foto otomatis dianalisis dan ditingkatkan jika perlu. Klik **Convert Foto** untuk mendeteksi bidang tertutup. Editor dan deteksi menggunakan raster yang sama; gambar asli tetap tersedia secara internal untuk memverifikasi jejak garis.
+   - Alur Convert Foto berjalan di browser pada FastAPI maupun hosting statis. TIFF yang tidak dapat dibaca di browser bisa didekode oleh server FastAPI lokal; pada hosting statis, konversikan varian tersebut ke PNG terlebih dahulu.
+     - Gunakan **scroll** pada editor untuk zoom ke kursor. Drag area kosong pada mode **Geser vertex**, atau gunakan **Space + drag** / tombol tengah di semua mode.
+     - Geser vertex lewat hitbox 12 px. Cincin hijau berarti vertex menempel persis ke vertex bidang lain dalam toleransi 10 px. Tahan **Alt** untuk melewati snapping. **Hapus Bidang** atau penghapusan vertex pada segitiga menghapus seluruh bidang. Bidang terkunci meminta konfirmasi; **Undo / Redo** memulihkan perubahan beserta datanya.
     - **Klik Titik Manual** menambah bidang. **Gambar ulang** mengganti geometri bidang aktif. Gunakan **Pilih Bidang** untuk klik beberapa bidang berturut-turut dan akhiri dengan **Selesai Pilih Bidang** atau **Escape**.
 2. **Kalibrasi & CRS**:
-   - Pengguna memasukkan **Luas resmi di dokumen (m²)** agar skala `m/px` dihitung otomatis.
-    - Pilih **Zona koordinat (CRS)** (bawaan `EPSG:23836`) dan, jika diketahui, masukkan X/Y untuk **titik acuan piksel** yang ditampilkan. Titik acuan ini berasal dari vertex awal bidang pertama pada gambar. Lokasi tanpa X/Y memakai perkiraan Sampang. Klik **Terapkan kalibrasi** untuk menetapkan satu skala bagi seluruh gambar.
+   - **Simpan Luas** pertama menetapkan faktor bersama `luas resmi / luas piksel²`. Luas resmi berikutnya dipakai sebagai pembanding; penguncian melindungi nilai tersimpan per bidang tanpa menggeser batas. Jika bidang acuan dihapus, skala terakhir dipertahankan sampai luas bidang acuan baru disimpan.
+     - Pilih **Zona koordinat (CRS)** (bawaan `EPSG:23836`) dan, jika diketahui, masukkan X/Y untuk **titik acuan piksel** yang ditampilkan. Titik acuan ini berasal dari vertex awal bidang pertama pada gambar. Lokasi tanpa X/Y memakai perkiraan Sampang.
 3. **Export Data**:
     - Klik **Ekspor hasil digitasi** dari editor. Di bawah pratinjau, centang bidang yang diperlukan, pilih format, lalu klik **Unduh pilihan**. Pratinjau langsung mengikuti centang. Gunakan **Unduh bidang aktif** untuk satu bidang, atau **Unduh semua bidang** jika ada beberapa bidang.
     - Untuk mengubah bidang aktif dan mengisi atributnya, gunakan pemilih di dalam **Keterangan bidang**. Isi **Nama file** bila perlu. Setiap unduhan menghasilkan satu dataset: satu kumpulan fitur GeoJSON, satu layer Shapefile di dalam ZIP, satu layer GeoPackage, atau satu gambar DXF berisi poligon dan teks keterangan. Panduan format tersedia di bagian paling bawah. FastAPI juga menyimpan salinan di `output/`.

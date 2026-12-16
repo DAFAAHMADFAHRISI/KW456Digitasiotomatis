@@ -63,21 +63,6 @@ export interface DetectedObjectItem {
   validation_status: string;
 }
 
-export interface UploadDigitizeResponse {
-  file_id?: number;
-  job_id?: number;
-  job_code?: string;
-  original_filename: string;
-  total_pages: number;
-  selected_page: number;
-  source_mode: string;
-  image_width: number;
-  image_height: number;
-  original_image_url: string;
-  overlay_image_url: string;
-  detected_objects: DetectedObjectItem[];
-}
-
 export interface ParcelAttributes {
   nama_pemilik: string;
   no_hak: string;

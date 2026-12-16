@@ -1,6 +1,5 @@
-// Raster thresholds in working pixels (input longest side capped at 1100 px).
-const PAPER_WINDOW = 29;
-const INK_CONTRAST = 23;
+import { luminance } from './photoEnhancement';
+import type { ImagePoint } from './digitizingGeometry';
 
 export function squareMorph(mask: Uint8Array, w: number, h: number, r: number, dilate: boolean) {
   if (r <= 0) return mask;
@@ -29,30 +28,59 @@ export const closeMask = (mask: Uint8Array, w: number, h: number, r: number) =>
 
 export const unionMasks = (a: Uint8Array, b: Uint8Array) => a.map((v, i) => v | b[i]);
 
-// Directional closing joins collinear dash runs without thickening everything.
-// Require at least two ink pixels at each end to avoid linking isolated specks.
+/** Trace a padded component with a bounded Moore-neighborhood walk. */
+export function traceContour(mask: Uint8Array, w: number): ImagePoint[] {
+  const first = mask.indexOf(1);
+  if (first < 0) return [];
+  const directions = [-1, -w - 1, -w, -w + 1, 1, w + 1, w, w - 1];
+  const seen = new Uint8Array(mask.length);
+  const points: ImagePoint[] = [];
+  let at = first, back = 0;
+  for (;;) {
+    const bit = 1 << back;
+    if (seen[at] & bit) return at === first ? points : [];
+    if (!seen[at]) points.push([at % w, Math.floor(at / w)]);
+    seen[at] |= bit;
+    let next = back;
+    while (!mask[at + directions[next]]) {
+      next = (next + 1) % 8;
+      if (next === back) return [];
+    }
+    const previous = (next + 7) % 8;
+    at += directions[next];
+    back = directions.indexOf(directions[previous] - directions[next]);
+  }
+}
+
+// Digital lines at several orientations: bridge short gaps between aligned
+// runs, with enough original ink at both ends to exclude isolated marks.
 export function bridgeDashes(mask: Uint8Array, w: number, h: number, maxGap: number) {
   const result = mask.slice();
-  for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [-1, 1]]) {
-    const step = dy * w + dx;
-    function scan(x0: number, y0: number) {
-      let run = 0, prevEnd = -1, prevRun = 0, pos = 0;
-      for (let x = x0, y = y0; x >= 0 && x < w && y < h; x += dx, y += dy, pos++) {
-        const i = y * w + x;
-        if (mask[i]) {
-          run++;
-          if (run === 2 && prevRun >= 2 && pos - prevEnd - 2 <= maxGap) {
-            for (let j = 2; j <= pos - prevEnd - 1; j++) result[i - j * step] = 1;
+  for (const transposed of [false, true]) {
+    const major = transposed ? h : w, minor = transposed ? w : h;
+    const slopes = transposed ? [0, 0.2, -0.2, 0.414, -0.414, 0.67, -0.67] :
+      [0, 0.2, -0.2, 0.414, -0.414, 0.67, -0.67, 1, -1];
+    for (const slope of slopes) {
+      const offsets = Int32Array.from({ length: major }, (_, x) => Math.round(x * slope));
+      const last = offsets[major - 1], gap = Math.floor(maxGap / Math.hypot(1, slope));
+      const minRun = 9;
+      const index = (x: number, y: number) => transposed ? x * w + y : y * w + x;
+      for (let intercept = -Math.max(0, last); intercept < minor - Math.min(0, last); intercept++) {
+        let run = 0, prevEnd = -1, prevRun = 0;
+        for (let x = 0; x < major; x++) {
+          const y = intercept + offsets[x];
+          if (y < 0 || y >= minor) continue;
+          if (!mask[index(x, y)]) {
+            if (run) { prevEnd = x - 1; prevRun = run; run = 0; }
+            continue;
           }
-        } else if (run) {
-          prevEnd = pos - 1;
-          prevRun = run;
-          run = 0;
+          run++;
+          if (run === minRun && prevRun >= minRun && x - prevEnd - run <= gap) {
+            for (let j = prevEnd + 1; j <= x - run; j++) result[index(j, intercept + offsets[j])] = 1;
+          }
         }
       }
     }
-    if (dy) for (let x = 0; x < w; x++) scan(x, 0);
-    if (dx) for (let y = dy ? 1 : 0; y < h; y++) scan(dx > 0 ? 0 : w - 1, y);
   }
   return result;
 }
@@ -119,19 +147,19 @@ function filterInk(mask: Uint8Array, w: number, h: number, minSpan: number) {
   return out;
 }
 
-export function prepareParcelMasks(data: Uint8ClampedArray, w: number, h: number) {
-  const size = w * h, gray = new Float32Array(size), sat = new Uint8Array(size), hist = new Uint32Array(256);
+export function prepareParcelMasks(data: Uint8ClampedArray, w: number, h: number, original = data) {
+  const size = w * h, gray = new Uint8Array(size), sat = new Uint8Array(size), hist = new Uint32Array(256);
   const sum = new Float64Array((w + 1) * (h + 1));
   const stride = w + 1;
   for (let y = 0; y < h; y++) {
     let row = 0;
     for (let x = 0; x < w; x++) {
       const i = y * w + x, j = 4 * i;
-      const r = data[j], g = data[j + 1], b = data[j + 2];
-      gray[i] = r * 0.299 + g * 0.587 + b * 0.114;
+    gray[i] = Math.round(luminance(data[j], data[j + 1], data[j + 2]));
       row += gray[i];
       sum[(y + 1) * stride + x + 1] = sum[y * stride + x + 1] + row;
-      const max = Math.max(r, g, b);
+    const r = original[j], g = original[j + 1], b = original[j + 2];
+    const max = Math.max(r, g, b);
       sat[i] = max ? Math.round(255 * (max - Math.min(r, g, b)) / max) : 0;
       hist[sat[i]]++;
     }
@@ -139,33 +167,44 @@ export function prepareParcelMasks(data: Uint8ClampedArray, w: number, h: number
   let median = 0, seen = hist[0];
   while (seen < size / 2 && median < 255) seen += hist[++median];
   const yellow = new Uint8Array(size), rawInk = new Uint8Array(size);
-  const half = PAPER_WINDOW >> 1;
+  const half = Math.max(8, Math.min(34, Math.round(Math.min(w, h) * 0.027)));
+  const span = Math.max(3, Math.min(16, Math.round(Math.min(w, h) * 0.012)));
   for (let y = 0; y < h; y++) {
     const top = Math.max(0, y - half), bottom = Math.min(h, y + half + 1);
     for (let x = 0; x < w; x++) {
       const i = y * w + x, j = i * 4;
-      const r = data[j], g = data[j + 1], b = data[j + 2];
+      const r = original[j], g = original[j + 1], b = original[j + 2];
       const max = Math.max(r, g), delta = max - b;
       // Hue 15..45 in OpenCV units, limited to yellow-green rather than red ink.
       if (b < Math.min(r, g) && max >= 110 && sat[i] >= Math.max(32, median + 21) && 2 * Math.abs(r - g) <= delta) yellow[i] = 1;
       const l = Math.max(0, x - half), rEdge = Math.min(w, x + half + 1);
       const mean = (sum[bottom * stride + rEdge] - sum[top * stride + rEdge] - sum[bottom * stride + l] + sum[top * stride + l]) / ((bottom - top) * (rEdge - l));
-      rawInk[i] = Number(gray[i] < Math.min(193, mean - INK_CONTRAST) || (gray[i] < 125 && mean - gray[i] > 9));
+      const drop = mean - gray[i];
+      if (drop < 7) continue;
+      // Require brighter paper on opposite sides of the stroke. A one-sided
+      // step from a cast shadow cannot form a parcel edge on its own.
+      const x0 = Math.max(0, x - span), x1 = Math.min(w - 1, x + span);
+      const y0 = Math.max(0, y - span), y1 = Math.min(h - 1, y + span);
+      const cross = Math.max(Math.min(gray[y * w + x0], gray[y * w + x1]), Math.min(gray[y0 * w + x], gray[y1 * w + x]),
+        Math.min(gray[y0 * w + x0], gray[y1 * w + x1]), Math.min(gray[y0 * w + x1], gray[y1 * w + x0])) - gray[i];
+      if (cross < Math.max(8, Math.min(22, drop * 0.28))) continue;
+      if (original !== data) {
+        const read = (x: number, y: number) => {
+          const p = (y * w + x) * 4;
+          return luminance(original[p], original[p + 1], original[p + 2]);
+        };
+        const sourceContrast = Math.max(Math.min(read(x0, y), read(x1, y)), Math.min(read(x, y0), read(x, y1)),
+          Math.min(read(x0, y0), read(x1, y1)), Math.min(read(x1, y0), read(x0, y1))) - read(x, y);
+        // Illumination correction may leave a narrow halo near a shadow step.
+        // A real ink pixel must also have a (possibly very faint) source trace.
+        if (sourceContrast < 3) continue;
+      }
+      rawInk[i] = 1;
     }
   }
   const highlight = filterInk(yellow, w, h, 6);
   const highlightCount = highlight.reduce((n, v) => n + v, 0);
   if (highlightCount < size * 0.0006 || highlightCount > size * 0.28) highlight.fill(0);
   const ink = filterInk(rawInk, w, h, Math.max(12, Math.round(Math.min(w, h) * 0.028)));
-  // One 2×2 opening to protect narrow real lines. The adaptive mask remains a
-  // fallback for scans where even the dominant stroke is only one pixel wide.
-  const opened = new Uint8Array(size);
-  for (let y = 0; y + 1 < h; y++) for (let x = 0; x + 1 < w; x++) {
-    const i = y * w + x;
-    if (rawInk[i] && rawInk[i + 1] && rawInk[i + w] && rawInk[i + w + 1]) {
-      opened[i] = opened[i + 1] = opened[i + w] = opened[i + w + 1] = 1;
-    }
-  }
-  const thick = filterInk(opened, w, h, Math.max(12, Math.round(Math.min(w, h) * 0.032)));
-  return { highlight, ink, thick, hasHighlight: highlight.some(Boolean) };
+  return { highlight, ink };
 }

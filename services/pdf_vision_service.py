@@ -32,10 +32,10 @@ class DetectedCandidate:
     priority_score: float = 0.0
 
 
-def decode_direct_image(image_bytes: bytes) -> ExtractedImageResult:
+def decode_direct_image(image_bytes: bytes, formats: tuple[str, ...] | None = None) -> ExtractedImageResult:
     """Decode a direct PNG/JPG/TIFF/BMP/WEBP upload into normalized PNG bytes."""
     try:
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        img = Image.open(io.BytesIO(image_bytes), formats=formats).convert("RGB")
     except Exception as exc:
         raise ValueError("File gambar tidak dapat dibaca.") from exc
 
