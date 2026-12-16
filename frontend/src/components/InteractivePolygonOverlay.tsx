@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import { booleanPointInPolygon } from "@turf/turf";
 import { useDigitizingViewport } from "../hooks/useDigitizingViewport";
 import type { DetectedObjectItem } from "../types/geospatial";
 import {
@@ -12,7 +13,7 @@ import {
 } from "../utils/geospatialCalc";
 
 
-type EditMode = "move" | "add" | "delete" | "pick" | "draw";
+type EditMode = "move" | "add" | "delete" | "pick" | "delete-parcel" | "draw";
 type AddResult = "added" | "duplicate";
 type PointerSample = { client: ImagePoint; noSnap: boolean };
 type GeometryDrag = { index: number; origin: ImagePoint; keepsTopology: (next: ImagePoint[]) => boolean };
@@ -37,7 +38,7 @@ interface InteractivePolygonOverlayProps {
   onChangePoints: (nextPoints: ImagePoint[]) => string | null;
   onAddPolygon: (pts: ImagePoint[]) => AddResult;
   areaLocked: boolean;
-  onDeletePolygon: () => boolean;
+  onDeletePolygon: (id: number) => boolean;
   canUndo: boolean;
   canRedo: boolean;
   onHistory: (direction: "undo" | "redo") => void;
@@ -87,8 +88,8 @@ function ParcelLabel({ point, unit, color, index }: {
   );
 }
 
-const OtherParcels = memo(function OtherParcels({ candidates, activeId, unit }: {
-  candidates: DetectedObjectItem[]; activeId: number | null; unit: number;
+const OtherParcels = memo(function OtherParcels({ candidates, activeId, unit, interiorOnly }: {
+  candidates: DetectedObjectItem[]; activeId: number | null; unit: number; interiorOnly: boolean;
 }) {
   const labelPoints = useMemo(() => candidates.map((c) => polygonLabelPoint(c.pixel_points)), [candidates]);
   return candidates.map((candidate, i) => {
@@ -97,6 +98,7 @@ const OtherParcels = memo(function OtherParcels({ candidates, activeId, unit }: 
     return (
       <g key={candidate.id}>
         <polygon data-parcel={candidate.id} className="editor-parcel" points={pointList(candidate.pixel_points)}
+          pointerEvents={interiorOnly ? "fill" : undefined}
           fill={palette.fill} stroke={palette.stroke} strokeWidth={UI.strokePx} strokeLinejoin="round"
           vectorEffect="non-scaling-stroke" />
         {candidate.pixel_points.map((point, idx) => (
@@ -229,7 +231,7 @@ export function InteractivePolygonOverlay({
     function keydown(e: KeyboardEvent) {
       if (e.code === "Escape") {
         if (gesture.current) cancelGesture();
-        else if (editMode === "pick" || editMode === "draw") setMode("move");
+        else if (editMode === "pick" || editMode === "delete-parcel" || editMode === "draw") setMode("move");
         return;
       }
       const viewport = viewportRef.current;
@@ -343,12 +345,12 @@ export function InteractivePolygonOverlay({
   }
 
   function removeVertex(index: number) {
-    if (points.length === 3) { deletePolygon(); return; }
+    if (points.length === 3 && activeId !== null) { deletePolygon(activeId); return; }
     if (commit(points.filter((_, i) => i !== index))) setSelectedVertex(-1);
   }
 
-  function deletePolygon() {
-    if (!picking && onDeletePolygon()) setMode("move");
+  function deletePolygon(id: number) {
+    if (!picking && onDeletePolygon(id)) setMode(editMode === "delete-parcel" ? editMode : "move");
   }
 
   async function pickParcel(pt: ImagePoint) {
@@ -411,7 +413,7 @@ export function InteractivePolygonOverlay({
       gesture.current = { ...base, kind: "pan", offset: camera.offset, selectId: parcelId != null ? Number(parcelId) : undefined };
     } else {
       gesture.current = { ...base, kind: "click", mode: editMode, offset: camera.offset,
-        selectId: editMode === "pick" && parcelId != null ? Number(parcelId) : undefined };
+        selectId: (editMode === "pick" || editMode === "delete-parcel") && parcelId != null ? Number(parcelId) : undefined };
     }
     cancelAnimationFrame(frame.current);
     // Keep the mode cursor until the screen-space drag threshold is crossed.
@@ -497,6 +499,12 @@ export function InteractivePolygonOverlay({
       const index = vertexAt(pt);
       if (index >= 0) removeVertex(index);
     } else if (inImage(pt)) {
+      if (g.mode === "delete-parcel" && g.selectId !== undefined) {
+        const parcel = candidates.find(({ id }) => id === g.selectId);
+        if (parcel && booleanPointInPolygon(pt, {
+          type: "Polygon", coordinates: [[...parcel.pixel_points, parcel.pixel_points[0]]],
+        }, { ignoreBoundary: true })) deletePolygon(parcel.id);
+      }
       if (g.mode === "pick") {
         if (g.selectId !== undefined) {
           pickRequest.current = null;
@@ -527,11 +535,12 @@ export function InteractivePolygonOverlay({
     move: "Seret vertex atau sisi poligon aktif untuk menyambungkannya ke bidang lain. Klik (+) untuk menambah vertex, atau klik kanan pada vertex untuk menghapusnya.",
     add: "Klik dekat sisi poligon untuk menambah vertex.",
     delete: "Klik vertex yang disorot merah. Jika tersisa tiga vertex, bidang akan dihapus.",
+    "delete-parcel": "Klik bagian dalam poligon yang ingin dihapus. Seret untuk menggeser tampilan.",
     draw: `Klik sudut bidang (${draft.length} titik), lalu pilih Selesai Gambar.`,
     pick: picking ? "Mendeteksi bidang…" : "Klik bidang yang terlihat untuk memilihnya, atau klik area yang belum ditandai untuk mendeteksi bidang baru.",
   };
   const cursor = interaction ? "grabbing" : spaceHeld ? "grab" : editMode === "move" ? (hover >= 0 || hoverEdge ? "move" : "grab")
-    : editMode === "delete" ? DELETE_CURSOR : "crosshair";
+    : editMode === "delete" || editMode === "delete-parcel" ? DELETE_CURSOR : "crosshair";
 
   return (
     <div className="editor-page">
@@ -600,7 +609,8 @@ export function InteractivePolygonOverlay({
                  <img src={imageUrl} alt="Peta Bidang"
                    className="stage-img" draggable={false} />
                  {!!camera.scale && <svg className="stage-svg" viewBox={`0 0 ${imageWidth} ${imageHeight}`} preserveAspectRatio="none">
-                   {showCandidates && <OtherParcels candidates={candidates} activeId={editMode === "draw" && !redraw ? null : activeId} unit={unit} />}
+                    {showCandidates && <OtherParcels candidates={candidates} activeId={editMode === "draw" && !redraw ? null : activeId}
+                      unit={unit} interiorOnly={editMode === "delete-parcel"} />}
                   {editMode === "move" && showFinalPolygon && !preview && points.length >= 3 && points.map(([x, y], i) => {
                     const [nx, ny] = points[(i + 1) % points.length];
                     return <line key={i} data-edge={i} x1={x} y1={y} x2={nx} y2={ny} stroke="transparent"
@@ -608,8 +618,8 @@ export function InteractivePolygonOverlay({
                   })}
                   {showFinalPolygon && <g pointerEvents="none">
                     {displayPoints.length >= 3 ? <polygon points={pointList(displayPoints)} fill={palette.fill}
-                      data-parcel={editMode === "pick" ? activeId ?? undefined : undefined}
-                      pointerEvents={editMode === "pick" ? "visiblePainted" : undefined}
+                       data-parcel={editMode === "draw" ? undefined : activeId ?? undefined}
+                       pointerEvents={editMode === "delete-parcel" ? "fill" : editMode === "pick" ? "visiblePainted" : undefined}
                       stroke={palette.stroke} strokeWidth={UI.selectedStrokePx} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
                       : displayPoints.length === 2 && <polyline points={pointList(displayPoints)} fill="none"
                         stroke={palette.stroke} strokeWidth={UI.selectedStrokePx} vectorEffect="non-scaling-stroke" />}
@@ -621,7 +631,7 @@ export function InteractivePolygonOverlay({
                       </g>
                     ))}
                     {displayPoints.map((point, idx) => <Vertex key={idx} point={point} unit={unit} color={palette.stroke}
-                      label={editMode === "draw" || candidates.length <= 1 ? `${idx + 1}` : `K${k}-${idx + 1}`}
+                      label={editMode === "draw" && !redraw ? `${idx + 1}` : `K${k}-${idx + 1}`}
                       hovered={editMode === "move" && idx === hover} selected={idx === selectedVertex}
                       deleting={editMode === "delete" && idx === hover} />)}
                     <ParcelLabel point={activeLabelPoint} unit={unit} color={palette.stroke} index={k} />
@@ -649,9 +659,9 @@ export function InteractivePolygonOverlay({
               <span className="control-label">Mode edit</span>
               <div className="radio-stack">
                 {([ ["move", "Geser vertex / sisi"], ["add", "Tambah vertex"], ["delete", "Hapus vertex"],
-                  ["pick", "Pilih bidang"] ] as const).map(([mode, label]) => (
+                   ["pick", "Pilih bidang"], ["delete-parcel", "Hapus bidang"] ] as const).map(([mode, label]) => (
                   <label key={mode} className="radio-option">
-                    <input type="radio" name="editMode" checked={editMode === mode} disabled={activeId === null && (mode === "add" || mode === "delete")}
+                     <input type="radio" name="editMode" checked={editMode === mode} disabled={activeId === null && (mode === "add" || mode === "delete" || mode === "delete-parcel")}
                       onChange={() => setMode(mode)} /> <span>{label}</span>
                   </label>
                 ))}
@@ -724,7 +734,12 @@ export function InteractivePolygonOverlay({
               }}>Perbaiki otomatis</button>
               <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => setMode("draw", true)}>Gambar ulang</button>
               <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"}
-                onClick={deletePolygon}>Hapus Bidang</button>
+                 onClick={() => { if (activeId !== null) deletePolygon(activeId); }}>
+                 <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ verticalAlign: "text-bottom" }}>
+                   <path d="M3 6h18M9 6V3h6v3m4 0-1 15H6L5 6m5 4v7m4-7v7" />
+                 </svg>{" Hapus Bidang"}
+               </button>
             </div>
             <button type="button" className="primary-btn full-width" disabled={!valid || editMode === "draw" || picking} onClick={onNextStep}>
               Lanjut ke Kalibrasi &amp; CRS →
