@@ -60,13 +60,13 @@ def normalize_export_stem(custom_filename: Optional[str]) -> str:
 
 
 class ExportPayload(BaseModel):
-    pixel_points: List[List[int]]
-    meters_per_pixel: float = 0.25
+    pixel_points: List[Tuple[FiniteFloat, FiniteFloat]]
+    meters_per_pixel: FiniteFloat = Field(default=0.25, gt=0)
     projected_crs: str = "EPSG:23836"
     custom_filename: Optional[str] = None
     export_format: str = "dxf"
-    anchor_x: Optional[float] = None
-    anchor_y: Optional[float] = None
+    anchor_x: Optional[FiniteFloat] = None
+    anchor_y: Optional[FiniteFloat] = None
     nama_pemilik: Optional[str] = None
     no_hak: Optional[str] = None
     nib: Optional[str] = None
@@ -96,6 +96,7 @@ class BatchExportPayload(BaseModel):
     parcels: List[BatchParcelPayload] = Field(min_length=1)
     reference_pixel: Tuple[FiniteFloat, FiniteFloat]
     meters_per_pixel: FiniteFloat = Field(gt=0)
+    area_scale_factor: Optional[FiniteFloat] = Field(default=None, gt=0)
     projected_crs: str = Field(pattern=r"^EPSG:[0-9]+$")
     custom_filename: str = ""
     export_format: Literal["geojson", "shapefile", "geopackage", "dxf"]
@@ -202,8 +203,6 @@ def export_cad(payload: ExportPayload) -> dict:
     if len(payload.pixel_points) < 3:
         raise HTTPException(status_code=400, detail="Minimal 3 titik poligon.")
 
-    pts = [(int(p[0]), int(p[1])) for p in payload.pixel_points]
-
     stem = normalize_export_stem(payload.custom_filename)
 
     attributes = {
@@ -215,18 +214,21 @@ def export_cad(payload: ExportPayload) -> dict:
         "keterangan": payload.keterangan or "",
     }
 
-    result = export_parcel_data(
-        pixel_points=pts,
-        export_format=payload.export_format,
-        output_dir=EXPORTS_DIR,
-        filename_stem=stem,
-        meters_per_pixel=payload.meters_per_pixel,
-        target_projected_crs=payload.projected_crs,
-        anchor_x=payload.anchor_x,
-        anchor_y=payload.anchor_y,
-        attributes=attributes,
-        extra_output_dir=OUTPUT_DIR,
-    )
+    try:
+        result = export_parcel_data(
+            pixel_points=payload.pixel_points,
+            export_format=payload.export_format,
+            output_dir=EXPORTS_DIR,
+            filename_stem=stem,
+            meters_per_pixel=payload.meters_per_pixel,
+            target_projected_crs=payload.projected_crs,
+            anchor_x=payload.anchor_x,
+            anchor_y=payload.anchor_y,
+            attributes=attributes,
+            extra_output_dir=OUTPUT_DIR,
+        )
+    except (ValueError, CRSError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return {
         "requested_format": payload.export_format,
@@ -239,7 +241,7 @@ def export_cad(payload: ExportPayload) -> dict:
 
 
 @app.post("/api/export/batch")
-def export_batch(payload: BatchExportPayload) -> dict:
+def export_batch(payload: BatchExportPayload, response: Response) -> dict:
     if (payload.anchor_x is None) != (payload.anchor_y is None):
         raise HTTPException(status_code=422, detail="Isi kedua koordinat acuan X dan Y.")
     stem = normalize_export_stem(payload.custom_filename)
@@ -253,6 +255,7 @@ def export_batch(payload: BatchExportPayload) -> dict:
             output_dir=EXPORTS_DIR,
             filename_stem=stem,
             meters_per_pixel=payload.meters_per_pixel,
+            area_scale_factor=payload.area_scale_factor,
             target_projected_crs=payload.projected_crs,
             reference_pixel=payload.reference_pixel,
             anchor_x=payload.anchor_x,
@@ -266,6 +269,7 @@ def export_batch(payload: BatchExportPayload) -> dict:
     except Exception as exc:
         logging.getLogger(__name__).exception("Gagal membuat ekspor batch %s", payload.export_format)
         raise HTTPException(status_code=500, detail=f"Gagal membuat file {payload.export_format}. Periksa format atau ruang penyimpanan server.") from exc
+    response.headers["X-Digitasi-Export"] = "export_parcel_batch:uniform-area-v1"
     return {
         "requested_format": payload.export_format,
         "actual_format": result.actual_format,
@@ -282,7 +286,8 @@ def download_export(filename: str) -> FileResponse:
     target = (EXPORTS_DIR / filename).resolve()
     if not target.is_file() or target.parent != EXPORTS_DIR.resolve():
         raise HTTPException(status_code=404, detail="Export file not found")
-    return FileResponse(path=str(target), filename=filename)
+    # The same filename can represent a newer export after another edit.
+    return FileResponse(path=str(target), filename=filename, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/exports/preview-upload")
@@ -354,4 +359,10 @@ async def preview_uploaded_cad(file: UploadFile = File(...)) -> dict:
 
 
 if FRONTEND_DIST.is_dir():
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route("/index.html", methods=["GET", "HEAD"], include_in_schema=False)
+    def frontend_entry() -> FileResponse:
+        # Revalidate the document that selects the hashed app and worker bundles.
+        return FileResponse(FRONTEND_DIST / "index.html", headers={"Cache-Control": "no-cache"})
+
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
