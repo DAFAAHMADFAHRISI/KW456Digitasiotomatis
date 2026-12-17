@@ -1,4 +1,4 @@
-import { computePixelArea, isPolygonValid, openRing, projectPointToSegment, samePoint, type ImagePoint } from './digitizingGeometry';
+import { computePixelArea, isPolygonValid, openRing, projectPointToSegment, samePoint, signedPixelArea, type ImagePoint } from './digitizingGeometry';
 import { createSnapGeometryCheck, createSnapIndex } from './polygonSnapping';
 import { luminance } from './photoEnhancement';
 
@@ -73,12 +73,7 @@ export function cleanAutoRing(input: ImagePoint[], epsilon: number, turnDeg: num
     points = candidate;
   }
   if (!usableAutoRing(points)) return [];
-  const [x, y] = points[0];
-  const signed = points.reduce((sum, p, i) => {
-    const q = points[(i + 1) % points.length];
-    return sum + (p[0] - x) * (q[1] - y) - (p[1] - y) * (q[0] - x);
-  }, 0);
-  return signed < 0 ? [points[0], ...points.slice(1).reverse()] : points;
+  return signedPixelArea(points) < 0 ? [points[0], ...points.slice(1).reverse()] : points;
 }
 
 function uniqueSamples(raw: ImagePoint[]) {
@@ -90,21 +85,21 @@ function tolerance(area: number) {
   return Math.max(1.25, Math.min(5, Math.sqrt(area) * 0.011)) * 1.025;
 }
 
-/** Align opposite edges only where both outlines trace the same continuous ink. */
-export function alignDetectedBorders(ring: ImagePoint[], neighbors: ReturnType<typeof createSnapIndex>, ink: Uint8Array, w: number) {
-  const radius = 4;
-  const preservesContacts = createSnapGeometryCheck(neighbors, ring, null);
-  let points = ring;
-  const matches: { i: number; j: number; start: ImagePoint; end: ImagePoint; span: number }[] = [];
+const SHARED_RADIUS = 4;
+
+/** Match opposite edges only where both outlines trace the same continuous stroke. */
+function borderMatches(ring: ImagePoint[], neighbors: ReturnType<typeof createSnapIndex>, ink: Uint8Array, w: number) {
+  const radius = SHARED_RADIUS;
+  const matches: { i: number; j: number; start: ImagePoint; end: ImagePoint; span: number; id: number; p: ImagePoint; q: ImagePoint }[] = [];
   for (let i = 0; i < ring.length; i++) {
-    const j = (i + 1) % points.length;
-    const a = points[i], b = points[j], len = length(a, b);
+    const j = (i + 1) % ring.length;
+    const a = ring[i], b = ring[j], len = length(a, b);
     if (len < 10) continue;
     const edges = neighbors.edges.search([
       Math.min(a[0], b[0]) - radius, Math.min(a[1], b[1]) - radius,
       Math.max(a[0], b[0]) + radius, Math.max(a[1], b[1]) + radius,
     ]).features;
-    for (const { properties: { segment: [p, q] } } of edges) {
+    for (const { properties: { id, segment: [p, q] } } of edges) {
       const edgeLength = length(p, q), ux = (q[0] - p[0]) / edgeLength, uy = (q[1] - p[1]) / edgeLength;
       if ((b[0] - a[0]) * ux + (b[1] - a[1]) * uy > -0.99 * len) continue;
       if ([a, b].some(([x, y]) => Math.abs((x - p[0]) * uy - (y - p[1]) * ux) > radius)) continue;
@@ -116,14 +111,15 @@ export function alignDetectedBorders(ring: ImagePoint[], neighbors: ReturnType<t
       for (let k = 0; k < 12; k++) {
         const anchor = at(start + (end - start) * (k + 0.5) / 12);
         const other = projectPointToSegment(anchor, a, b)!.point;
-        const steps = Math.max(2, Math.ceil(length(anchor, other) * 2));
+        const offset = (other[0] - anchor[0]) * -uy + (other[1] - anchor[1]) * ux;
+        const steps = Math.ceil((Math.abs(offset) + 2) * 2);
         let foundInk = false, foundGap = false, twoStrokes = false;
-        for (let step = 0; step <= steps + 4; step++) {
+        for (let step = 0; step <= steps; step++) {
           // Scan a pixel beyond both estimates; the real stroke centre may
           // lie just outside a simplified contour on a curved raster edge.
-          const t = (step - 2) / steps, x = Math.round(anchor[0] + (other[0] - anchor[0]) * t);
-          const y = Math.round(anchor[1] + (other[1] - anchor[1]) * t);
-          if (ink[y * w + x]) {
+          const d = Math.min(0, offset) - 1 + (Math.abs(offset) + 2) * step / steps;
+          const x = Math.round(anchor[0] - uy * d), y = Math.round(anchor[1] + ux * d);
+          if (x >= 0 && x < w && y >= 0 && y < ink.length / w && ink[y * w + x]) {
             if (foundGap) twoStrokes = true;
             foundInk = true;
           } else if (foundInk) foundGap = true;
@@ -131,17 +127,77 @@ export function alignDetectedBorders(ring: ImagePoint[], neighbors: ReturnType<t
         if (foundInk && !twoStrokes) supported++;
       }
       if (supported < 8) continue;
-      const project = (v: ImagePoint) => length(v, p) <= radius ? p : length(v, q) <= radius ? q : at(along(v));
-      matches.push({ i, j, start: project(a), end: project(b), span: end - start });
+      const join = (v: ImagePoint, flank: ImagePoint) => {
+        if (length(v, p) <= radius) return p;
+        if (length(v, q) <= radius) return q;
+        // A T junction should stay on the incoming side as well as on the
+        // shared line. Orthogonal projection can pull that side off the ink.
+        const dx = flank[0] - v[0], dy = flank[1] - v[1];
+        const cross = dx * uy - dy * ux;
+        if (Math.abs(cross) > 0.14 * Math.hypot(dx, dy)) {
+          const t = ((p[0] - v[0]) * dy - (p[1] - v[1]) * dx) / cross;
+          const junction = at(t);
+          if (length(v, junction) <= radius) return junction;
+        }
+        return at(along(v));
+      };
+      matches.push({ i, j, start: join(a, ring[(i + ring.length - 1) % ring.length]),
+        end: join(b, ring[(j + 1) % ring.length]), span: end - start, id, p, q });
     }
   }
+  return matches.sort((a, b) => b.span - a.span);
+}
+
+// Try a coarser seed only when the contour contains several short fragments.
+// The seed is never used as a measured outline without fitting its sides.
+export function* coarseAutoContours(raw: ImagePoint[], epsilon: number, count: number) {
+  const points = uniqueSamples(raw);
+  for (const factor of [4, 3, 2]) {
+    const ring = cleanAutoRing(closedRdp(points, epsilon * factor), epsilon, 12);
+    if (ring.length >= 3 && ring.length < count && ring.every((p, i) => length(p, ring[(i + 1) % ring.length]) >= 12)) yield ring;
+  }
+}
+
+function boundedAlignment(before: ImagePoint[], after: ImagePoint[]) {
+  return usableAutoRing(after) && Math.abs(computePixelArea(after) - computePixelArea(before)) <= perimeter(before) * SHARED_RADIUS;
+}
+
+/** Complete opposite sides can share one line without privileging either face. */
+export function reconcileDetectedBorder(ring: ImagePoint[], neighbors: ImagePoint[][], index: ReturnType<typeof createSnapIndex>,
+  ink: Uint8Array, w: number, supported: (points: ImagePoint[]) => boolean) {
+  const midpoint = (a: ImagePoint, b: ImagePoint): ImagePoint => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  for (const { i, j, start, end, id, p, q } of borderMatches(ring, index, ink, w)) {
+    if (start !== q || end !== p || (samePoint(ring[i], q) && samePoint(ring[j], p))) continue;
+    const sharedStart = midpoint(ring[i], q), sharedEnd = midpoint(ring[j], p);
+    const other = neighbors[id];
+    const first = ring.map((v, k) => k === i ? sharedStart : k === j ? sharedEnd : v);
+    const second = other.map((v) => v === q ? sharedStart : v === p ? sharedEnd : v);
+    if (!boundedAlignment(ring, first) || !boundedAlignment(other, second) || !supported(first) || !supported(second)) continue;
+    const remaining = createSnapIndex(neighbors.flatMap((pixel_points, k) => k === id ? [] : [{ id: k, pixel_points }]));
+    const noOverlap = createSnapGeometryCheck(remaining, [], null);
+    if (!noOverlap(first) || !noOverlap(second) || !createSnapGeometryCheck(remaining, other, null)(second)) continue;
+    const updated = createSnapIndex([{ id, pixel_points: second }]);
+    if (createSnapGeometryCheck(updated, [], null)(first)) return { first, second, id };
+  }
+  return null;
+}
+
+export function alignDetectedBorders(ring: ImagePoint[], neighbors: ReturnType<typeof createSnapIndex>, ink: Uint8Array, w: number,
+  supported: (points: ImagePoint[]) => boolean, repairOverlap = false) {
+  const matches = borderMatches(ring, neighbors, ink, w);
+  if (!matches.length) return ring;
+  const noOverlap = createSnapGeometryCheck(neighbors, [], null);
+  let points = ring;
   const updates = new Map<number, ImagePoint>();
-  for (const { i, j, start, end } of matches.sort((a, b) => b.span - a.span)) {
+  for (const { i, j, start, end } of matches) {
     if (!updates.has(i)) updates.set(i, start);
     if (!updates.has(j)) updates.set(j, end);
   }
-  const allowed = (next: ImagePoint[]) => usableAutoRing(next) &&
-    Math.abs(computePixelArea(next) - computePixelArea(ring)) <= Math.max(3, computePixelArea(ring) * 0.025) && preservesContacts(next);
+  // An overlapping estimate can cross the fixed outline at a false corner.
+  // Keep established shared spans, but let an evidenced snap resolve the
+  // crossing instead of preserving an isolated, incidental point contact.
+  const preserves = createSnapGeometryCheck(neighbors, ring, null, { preservePointContacts: !repairOverlap || noOverlap(ring) });
+  const allowed = (next: ImagePoint[]) => boundedAlignment(ring, next) && supported(next) && noOverlap(next) && preserves(next);
   const all = ring.map((v, i) => updates.get(i) ?? v);
   if (updates.size && allowed(all)) return all;
   for (const { i, j, start, end } of matches) {
@@ -199,20 +255,27 @@ export function simplifyAutoContour(raw: ImagePoint[]) {
   return null;
 }
 
-// Robust edge fit: bin ink along each edge, then use median slope/intercept.
-// Discard poor longitudinal support, off-angle marks and implausible corner shifts.
-export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h: number, epsilon: number, band: number,
-  visible: Uint8Array = ink, raster?: Uint8ClampedArray) {
-  function gray(x: number, y: number) {
+const median = (values: number[]) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
+
+export type StrokeSignal = (x: number, y: number, highlighted: boolean) => number;
+
+export function rasterStrokeSignal(read: (x: number, y: number, highlighted: boolean) => number, w: number, h: number): StrokeSignal {
+  return (x, y, highlighted) => {
     const left = Math.max(0, Math.min(w - 2, Math.floor(x))), top = Math.max(0, Math.min(h - 2, Math.floor(y)));
     const fx = Math.max(0, Math.min(1, x - left)), fy = Math.max(0, Math.min(1, y - top));
-    const read = (px: number, py: number) => {
-      const i = 4 * (py * w + px);
-      return luminance(raster![i], raster![i + 1], raster![i + 2]);
-    };
-    return (read(left, top) * (1 - fx) + read(left + 1, top) * fx) * (1 - fy) +
-      (read(left, top + 1) * (1 - fx) + read(left + 1, top + 1) * fx) * fy;
-  }
+    return (read(left, top, highlighted) * (1 - fx) + read(left + 1, top, highlighted) * fx) * (1 - fy) +
+      (read(left, top + 1, highlighted) * (1 - fx) + read(left + 1, top + 1, highlighted) * fx) * fy;
+  };
+}
+
+export function strokeStrength(r: number, g: number, b: number, highlighted: boolean) {
+  return highlighted ? Math.min(r, g) - b : -luminance(r, g, b);
+}
+
+// Robust edge fit: bin stroke centres along each edge, then fit the inliers.
+// Discard poor longitudinal support, off-angle marks and implausible corner shifts.
+export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h: number, epsilon: number, band: number,
+  visible: Uint8Array, signal: StrokeSignal, highlighted: boolean, sourceScale: number, coarseSeed = false) {
   const lines = ring.map((a, i) => {
     const b = ring[(i + 1) % ring.length];
     const len = length(a, b);
@@ -220,49 +283,86 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
     const ux = (b[0] - a[0]) / len, uy = (b[1] - a[1]) / len;
     const samples: ImagePoint[] = [];
     const bins = Math.max(12, Math.min(30, Math.ceil(len / 7)));
+    // A filtered highlighter can leave a wider interior contour than ink.
+    const search = highlighted || coarseSeed ? band + 3 : band + 1;
     for (let j = 0; j < bins; j++) {
       const s = len * (0.12 + 0.76 * (j + 0.5) / bins);
       const x = a[0] + ux * s, y = a[1] + uy * s;
-      const offsets = new Set<number>();
-      for (let d = -band; d <= band; d++) {
+      const atInk = (d: number) => {
         const px = Math.round(x - uy * d), py = Math.round(y + ux * d);
-        if (px >= 0 && px < w && py >= 0 && py < h && ink[py * w + px]) offsets.add(d);
+        return px >= 0 && px < w && py >= 0 && py < h && ink[py * w + px] !== 0;
+      };
+      let nearest: number | undefined;
+      for (let d = 0; d <= search && nearest === undefined; d++) {
+        if (atInk(-d)) nearest = -d;
+        else if (atInk(d)) nearest = d;
       }
-      if (offsets.size) {
-        const sorted = [...offsets];
-        // Use the contiguous run nearest the contour, not neighboring parallel ink.
-        let k = sorted.reduce((best, val, idx) => Math.abs(val) < Math.abs(sorted[best]) ? idx : best, 0);
-        let lo = k;
-        while (lo > 0 && sorted[lo] - sorted[lo - 1] === 1) lo--;
-        while (k + 1 < sorted.length && sorted[k + 1] - sorted[k] === 1) k++;
-        let centre = (sorted[lo] + sorted[k]) / 2;
-        if (raster) {
-          const from = sorted[lo] - 1.5, to = sorted[k] + 1.5;
-          const read = (d: number) => gray(x - uy * d, y + ux * d);
-          const paper = Math.min(read(from), read(to));
-          let weight = 0, moment = 0;
-          for (let d = from; d <= to; d += 0.5) {
-            const dark = Math.max(0, paper - read(d));
-            weight += dark;
-            moment += dark * d;
-          }
-          if (weight >= 12 && Math.abs(moment / weight - centre) <= 0.85) centre = moment / weight;
-        }
-        samples.push([s, centre]);
+      if (nearest === undefined) continue;
+      // Find the two sides of one stroke. A run ending at the search limit
+      // is incomplete evidence; its midpoint would depend on the contour side.
+      const limit = Math.max(16, band * 3);
+      let lo = nearest, hi = nearest;
+      while (lo > -limit && atInk(lo - 1)) lo--;
+      while (hi < limit && atInk(hi + 1)) hi++;
+      if (lo === -limit || hi === limit) continue;
+      let centre = (lo + hi) / 2;
+      const read = (d: number) => signal(x - uy * d, y + ux * d, highlighted);
+      const localLeft = read(lo - 1.5), localRight = read(hi + 1.5);
+      const uneven = Math.abs(localLeft - localRight) > 1;
+      const padding = highlighted || hi - lo >= 4 ? 3 : uneven ? 2.5 : 1.5;
+      const from = lo - (atInk(lo - 2) ? 1 : padding), to = hi + (atInk(hi + 2) ? 1 : padding);
+      const left = read(from), right = read(to);
+      let weight = 0, moment = 0;
+      // Sample both ends symmetrically. Native-resolution profiles need a
+      // finer step than the detector grid, where a thin stroke may be one pixel.
+      const samplesPerPixel = uneven ? 10 : highlighted ? 4 : 2;
+      const steps = Math.ceil((to - from) * Math.min(32, samplesPerPixel * sourceScale));
+      for (let k = 0; k <= steps; k++) {
+        const d = from + (to - from) * k / steps;
+        const background = highlighted || uneven ? left + (right - left) * (d - from) / (to - from) : Math.max(left, right);
+        const strength = Math.max(0, read(d) - background);
+        const quadratureWeight = k === 0 || k === steps ? 0.5 : 1;
+        weight += strength * quadratureWeight;
+        moment += strength * quadratureWeight * d;
       }
+      if (weight * (to - from) / steps >= 6 && Math.abs(moment / weight - centre) <= 0.85) centre = moment / weight;
+      samples.push([s, centre]);
     }
     if (samples.length < bins * 0.5 || samples[samples.length - 1][0] - samples[0][0] < len * 0.45) return null;
-    const median = (v: number[]) => v.sort((a, b) => a - b)[Math.floor(v.length / 2)];
     const slopes = samples.flatMap(([s, d], i) => samples.slice(i + 1).filter(([t]) => t - s >= len * 0.22)
       .map(([t, e]) => (e - d) / (t - s)));
     if (!slopes.length) return null;
     const m = median(slopes);
     if (Math.abs(m) > 0.18) return null;
     const off = median(samples.map(([s, d]) => d - m * s));
-    if (median(samples.map(([s, d]) => Math.abs(d - m * s - off))) > 1.8) return null;
-    const nx = -uy - m * ux, ny = ux - m * uy;
-    return [nx, ny, nx * a[0] + ny * a[1] + off];
+    const residual = median(samples.map(([s, d]) => Math.abs(d - m * s - off)));
+    if (residual > 1.8) return null;
+    const cutoff = Math.max(0.35, Math.min(1.8, residual * 3));
+    const inliers = samples.filter(([s, d]) => Math.abs(d - m * s - off) <= cutoff);
+    if (inliers.length < bins * 0.5 || inliers[inliers.length - 1][0] - inliers[0][0] < len * 0.45) return null;
+    // Downweight profiles far from the robust centreline, e.g. where a
+    // speck or shadow deforms one side of the stroke without creating a gap.
+    const noiseScale = Math.max(0.06, residual * 2);
+    const weights = inliers.map(([s, d]) => 1 / (1 + ((d - m * s - off) / noiseScale) ** 2));
+    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+    const s0 = inliers.reduce((sum, [s], i) => sum + s * weights[i], 0) / totalWeight;
+    const d0 = inliers.reduce((sum, [, d], i) => sum + d * weights[i], 0) / totalWeight;
+    let ss = 0, sd = 0, dd = 0;
+    for (const [i, [s, d]] of inliers.entries()) {
+      ss += weights[i] * (s - s0) ** 2;
+      sd += weights[i] * (s - s0) * (d - d0);
+      dd += weights[i] * (d - d0) ** 2;
+    }
+    // An exact majority on the robust line is stronger evidence than the
+    // few noisy profiles at the ends of an otherwise uniform stroke.
+    const exact = residual < 1e-9;
+    const angle = exact ? Math.atan(m) : Math.atan2(2 * sd, ss - dd) / 2;
+    const nx = -uy * Math.cos(angle) - ux * Math.sin(angle);
+    const ny = ux * Math.cos(angle) - uy * Math.sin(angle);
+    const intercept = exact ? off * Math.cos(angle) : -s0 * Math.sin(angle) + d0 * Math.cos(angle);
+    return [nx, ny, nx * a[0] + ny * a[1] + intercept];
   });
+  if (coarseSeed && lines.some((line) => !line)) return ring;
   function hasEvidence([ax, ay]: ImagePoint, [bx, by]: ImagePoint) {
     const n = Math.max(5, Math.ceil(Math.hypot(bx - ax, by - ay) / 3));
     let hits = 0;
@@ -280,18 +380,21 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
     const a = lines[prev], b = lines[j];
     if (!a || !b) continue;
     const bevel = length(ring[i], ring[j]);
-    if (bevel > Math.max(9, epsilon * 4.0) || bevel > 0.3 * Math.min(length(ring[prev], ring[i]), length(ring[j], ring[nextEdge]))) continue;
+    if (bevel > Math.max(highlighted ? band * 4 : 9, epsilon * 4) ||
+      bevel > (highlighted ? 0.45 : 0.3) * Math.min(length(ring[prev], ring[i]), length(ring[j], ring[nextEdge]))) continue;
     // A visible, deliberate chamfer is not a raster artifact.
-    if (lines[i] && bevel > 7) continue;
+    const chamfer = lines[i];
+    const distinctLine = chamfer && [a, b].every(([nx, ny]) => Math.abs(nx * chamfer[1] - ny * chamfer[0]) > 0.15);
+    if (bevel > 7 && (highlighted ? distinctLine : chamfer)) continue;
     const det = a[0] * b[1] - a[1] * b[0];
     if (Math.abs(det) < 0.42) continue;
     const p: ImagePoint = [(a[2] * b[1] - a[1] * b[2]) / det, (a[0] * b[2] - a[2] * b[0]) / det];
     if (p[0] < 0 || p[0] >= w || p[1] < 0 || p[1] >= h ||
-      Math.max(length(p, ring[i]), length(p, ring[j])) > Math.max(band * 2, bevel * 1.35) ||
+      Math.max(length(p, ring[i]), length(p, ring[j])) > Math.max(band * (highlighted ? 3 : 2), bevel * 1.35) ||
       !hasEvidence(ring[i], p) || !hasEvidence(p, ring[j])) continue;
     const repaired = ring.flatMap((q, k) => k === i ? [p] : k === j ? [] : [q]);
     if (usableAutoRing(repaired) && Math.abs(computePixelArea(repaired) / computePixelArea(ring) - 1) <= 0.06) {
-      return restoreCorners(repaired, ink, w, h, epsilon, band, visible, raster);
+      return restoreCorners(repaired, ink, w, h, epsilon, band, visible, signal, highlighted, sourceScale, coarseSeed);
     }
   }
   const next = ring.map((p, i): ImagePoint => {
@@ -300,11 +403,28 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
     const det = a[0] * b[1] - a[1] * b[0];
     if (Math.abs(det) < 0.14) return p;
     const x = (a[2] * b[1] - a[1] * b[2]) / det, y = (a[0] * b[2] - a[2] * b[0]) / det;
-    const shift = Math.min(Math.max(band * 1.5, epsilon * 2.5), 0.4 * Math.min(length(p, ring[(i + ring.length - 1) % ring.length]), length(p, ring[(i + 1) % ring.length])));
-    return x >= 0 && x < w && y >= 0 && y < h && Math.hypot(x - p[0], y - p[1]) <= shift ? [x, y] : p;
+    const move = Math.hypot(x - p[0], y - p[1]);
+    const nearby = move <= 0.4 * Math.min(length(p, ring[(i + ring.length - 1) % ring.length]), length(p, ring[(i + 1) % ring.length]));
+    // Acute corners can be much further from the interior contour than the
+    // stroke width. Check the two perpendicular shifts as well as edge length.
+    const limit = Math.max(band * 1.5, epsilon * 2.5);
+    const offset = Math.max(...[a, b].map(([nx, ny, c]) => Math.abs(nx * p[0] + ny * p[1] - c)));
+    const corner: ImagePoint = [x, y];
+    if (x < 0 || x >= w || y < 0 || y >= h || !nearby || offset > (coarseSeed ? Math.max(limit, band + 3) : limit)) return p;
+    if (!highlighted && move > limit) {
+      // At an acute angle, a small normal offset causes a much larger
+      // intersection shift. Require visible ink on both extended sides.
+      const previous = ring[(i + ring.length - 1) % ring.length], following = ring[(i + 1) % ring.length];
+      if (![previous, following].every(([u, v]) => {
+        const fraction = Math.min(0.5, (move + 2) / Math.hypot(u - x, v - y));
+        return hasEvidence(corner, [x + (u - x) * fraction, y + (v - y) * fraction]);
+      })) return p;
+    }
+    return corner;
   });
+  if (coarseSeed && next.some((point, i) => point === ring[i])) return ring;
   // Fitting moves the boundary from the inside of the ink to its centre.
   // Bound the expected change by stroke width and perimeter, not only area.
-  const allowedChange = Math.min(computePixelArea(ring) * 0.17, perimeter(ring) * band * 0.75);
+  const allowedChange = Math.min(computePixelArea(ring) * 0.28, perimeter(ring) * band * (highlighted ? 2 : 1.5));
   return usableAutoRing(next) && Math.abs(computePixelArea(next) - computePixelArea(ring)) <= allowedChange ? next : ring;
 }

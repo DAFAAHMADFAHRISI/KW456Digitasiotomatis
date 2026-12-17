@@ -1,9 +1,9 @@
 import { API_BASE_URL } from '../api/client';
-import type { PhotoDetection } from './clientVision';
 import type { ImagePoint } from './digitizingGeometry';
-import type { LoadedPhoto, PhotoCommand, PhotoResponse } from './photoConversion.worker';
+import type { DetectionResponse, LoadedPhoto, PhotoCommand, PhotoResponse } from './photoConversion.worker';
 
 export function createPhotoConversion() {
+  const trace = new URLSearchParams(window.location.search).get('digitasiTrace') === '1';
   const worker = new Worker(new URL('./photoConversion.worker.ts', import.meta.url), { type: 'module' });
   const pending = new Map<number, { resolve: (result: PhotoResponse) => void; reject: (error: Error) => void }>();
   const controller = new AbortController();
@@ -66,5 +66,9 @@ export function createPhotoConversion() {
   }
 
   return { close, load,
-    detect: (point?: ImagePoint, existing?: ImagePoint[][]) => send<PhotoDetection>({ type: 'detect', point, existing }) };
+    detect: async (point?: ImagePoint, existing?: ImagePoint[][]) => {
+      const { runtime, ...result } = await send<DetectionResponse>({ type: 'detect', point, existing, trace });
+      if (runtime) console.info('[digitasi:detector]', JSON.stringify({ ...runtime, failure: result.failure, attempts: result.attempts }));
+      return result;
+    } };
 }

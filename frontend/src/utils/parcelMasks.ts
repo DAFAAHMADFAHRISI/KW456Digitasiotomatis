@@ -54,16 +54,17 @@ export function traceContour(mask: Uint8Array, w: number): ImagePoint[] {
 
 // Digital lines at several orientations: bridge short gaps between aligned
 // runs, with enough original ink at both ends to exclude isolated marks.
-export function bridgeDashes(mask: Uint8Array, w: number, h: number, maxGap: number) {
+export function bridgeDashes(mask: Uint8Array, w: number, h: number, maxGap: number, fine = false) {
   const result = mask.slice();
   for (const transposed of [false, true]) {
     const major = transposed ? h : w, minor = transposed ? w : h;
-    const slopes = transposed ? [0, 0.2, -0.2, 0.414, -0.414, 0.67, -0.67] :
+    const slopes = fine ? Array.from({ length: transposed ? 19 : 21 }, (_, i) => (i - (transposed ? 9 : 10)) / 10) :
+      transposed ? [0, 0.2, -0.2, 0.414, -0.414, 0.67, -0.67] :
       [0, 0.2, -0.2, 0.414, -0.414, 0.67, -0.67, 1, -1];
     for (const slope of slopes) {
       const offsets = Int32Array.from({ length: major }, (_, x) => Math.round(x * slope));
       const last = offsets[major - 1], gap = Math.floor(maxGap / Math.hypot(1, slope));
-      const minRun = 9;
+      const minRun = fine ? Math.max(9, gap + 2) : 9;
       const index = (x: number, y: number) => transposed ? x * w + y : y * w + x;
       for (let intercept = -Math.max(0, last); intercept < minor - Math.min(0, last); intercept++) {
         let run = 0, prevEnd = -1, prevRun = 0;
@@ -98,10 +99,15 @@ export interface Component {
 
 // Linear labeling. Build crop only for components that survive bounding checks.
 export function* components(mask: Uint8Array, w: number, h: number, value: number,
-  accept: (count: number, width: number, height: number, touchesEdge: boolean) => boolean): Generator<Component> {
+  accept: (count: number, width: number, height: number, touchesEdge: boolean) => boolean,
+  seed?: ImagePoint): Generator<Component> {
   const visited = new Uint8Array(mask.length);
   const queue = new Int32Array(mask.length);
-  for (let start = 0; start < mask.length; start++) {
+  const xSeed = seed ? Math.round(seed[0]) : 0, ySeed = seed ? Math.round(seed[1]) : 0;
+  if (xSeed < 0 || ySeed < 0 || xSeed >= w || ySeed >= h) return;
+  const first = ySeed * w + xSeed;
+  const stop = seed ? first + 1 : mask.length;
+  for (let start = first; start < stop; start++) {
     if (visited[start] || mask[start] !== value) continue;
     queue[0] = start;
     visited[start] = 1;
@@ -113,6 +119,7 @@ export function* components(mask: Uint8Array, w: number, h: number, value: numbe
       const i = queue[j], x = i % w, y = (i - x) / w;
       minX = Math.min(minX, x); maxX = Math.max(maxX, x);
       minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+      if (seed && (x === 0 || y === 0 || x === w - 1 || y === h - 1)) break;
       if (x > 0) enqueue(i - 1);
       if (x + 1 < w) enqueue(i + 1);
       if (y > 0) enqueue(i - w);
@@ -147,19 +154,28 @@ function filterInk(mask: Uint8Array, w: number, h: number, minSpan: number) {
   return out;
 }
 
-export function prepareParcelMasks(data: Uint8ClampedArray, w: number, h: number, original = data) {
+export type InkMode = 'standard' | 'wide' | 'local' | 'multiscale';
+
+export function prepareParcelMasks(data: Uint8ClampedArray, w: number, h: number, original = data,
+  mode: InkMode = 'standard', workingShort = Math.min(w, h)) {
   const size = w * h, gray = new Uint8Array(size), sat = new Uint8Array(size), hist = new Uint32Array(256);
   const sum = new Float64Array((w + 1) * (h + 1));
+  const adaptive = mode === 'local' || mode === 'multiscale';
+  const squares = adaptive ? new Float64Array(sum.length) : undefined;
   const stride = w + 1;
   for (let y = 0; y < h; y++) {
-    let row = 0;
+    let row = 0, squareRow = 0;
     for (let x = 0; x < w; x++) {
       const i = y * w + x, j = 4 * i;
-    gray[i] = Math.round(luminance(data[j], data[j + 1], data[j + 2]));
+      gray[i] = Math.round(luminance(data[j], data[j + 1], data[j + 2]));
       row += gray[i];
       sum[(y + 1) * stride + x + 1] = sum[y * stride + x + 1] + row;
-    const r = original[j], g = original[j + 1], b = original[j + 2];
-    const max = Math.max(r, g, b);
+      if (squares) {
+        squareRow += gray[i] ** 2;
+        squares[(y + 1) * stride + x + 1] = squares[y * stride + x + 1] + squareRow;
+      }
+      const r = original[j], g = original[j + 1], b = original[j + 2];
+      const max = Math.max(r, g, b);
       sat[i] = max ? Math.round(255 * (max - Math.min(r, g, b)) / max) : 0;
       hist[sat[i]]++;
     }
@@ -167,8 +183,21 @@ export function prepareParcelMasks(data: Uint8ClampedArray, w: number, h: number
   let median = 0, seen = hist[0];
   while (seen < size / 2 && median < 255) seen += hist[++median];
   const yellow = new Uint8Array(size), rawInk = new Uint8Array(size);
-  const half = Math.max(8, Math.min(34, Math.round(Math.min(w, h) * 0.027)));
-  const span = Math.max(3, Math.min(16, Math.round(Math.min(w, h) * 0.012)));
+  const half = Math.max(8, Math.min(34, Math.round(workingShort * 0.027))) * (mode === 'multiscale' ? 2 : 1);
+  const span = Math.max(3, Math.min(16, Math.round(workingShort * 0.012))) * (mode === 'wide' || mode === 'multiscale' ? 2 : 1);
+  const crossContrast = (read: (x: number, y: number) => number, x: number, y: number, distance: number) => {
+    const x0 = Math.max(0, x - distance), x1 = Math.min(w - 1, x + distance);
+    const y0 = Math.max(0, y - distance), y1 = Math.min(h - 1, y + distance);
+    return Math.max(Math.min(read(x0, y), read(x1, y)), Math.min(read(x, y0), read(x, y1)),
+      Math.min(read(x0, y0), read(x1, y1)), Math.min(read(x1, y0), read(x0, y1))) - read(x, y);
+  };
+  const readGray = (x: number, y: number) => gray[y * w + x];
+  const readSource = (x: number, y: number) => {
+    const p = (y * w + x) * 4;
+    return luminance(original[p], original[p + 1], original[p + 2]);
+  };
+  const boxMean = (table: Float64Array, l: number, t: number, r: number, b: number) =>
+    (table[b * stride + r] - table[t * stride + r] - table[b * stride + l] + table[t * stride + l]) / ((r - l) * (b - t));
   for (let y = 0; y < h; y++) {
     const top = Math.max(0, y - half), bottom = Math.min(h, y + half + 1);
     for (let x = 0; x < w; x++) {
@@ -178,26 +207,39 @@ export function prepareParcelMasks(data: Uint8ClampedArray, w: number, h: number
       // Hue 15..45 in OpenCV units, limited to yellow-green rather than red ink.
       if (b < Math.min(r, g) && max >= 110 && sat[i] >= Math.max(32, median + 21) && 2 * Math.abs(r - g) <= delta) yellow[i] = 1;
       const l = Math.max(0, x - half), rEdge = Math.min(w, x + half + 1);
-      const mean = (sum[bottom * stride + rEdge] - sum[top * stride + rEdge] - sum[bottom * stride + l] + sum[top * stride + l]) / ((bottom - top) * (rEdge - l));
+      let windowLeft = l, windowTop = top, windowRight = rEdge, windowBottom = bottom;
+      let mean = boxMean(sum, l, top, rEdge, bottom);
+      let cross: number | undefined;
+      if (adaptive && mean - gray[i] < 5) {
+        cross = crossContrast(readGray, x, y, span);
+        if (cross < 3) continue;
+        // At a weak-to-strong junction the darker crossing can dominate the
+        // full window. Estimate paper and variance on the brighter half.
+        for (const [a, b, c, d] of [[l, top, x, bottom], [x + 1, top, rEdge, bottom],
+          [l, top, rEdge, y], [l, y + 1, rEdge, bottom]]) {
+          if (c - a < 3 || d - b < 3) continue;
+          const side = boxMean(sum, a, b, c, d);
+          if (side > mean) {
+            mean = side;
+            [windowLeft, windowTop, windowRight, windowBottom] = [a, b, c, d];
+          }
+        }
+      }
       const drop = mean - gray[i];
-      if (drop < 7) continue;
+      if (drop < (adaptive ? 2.5 : 7)) continue;
       // Require brighter paper on opposite sides of the stroke. A one-sided
       // step from a cast shadow cannot form a parcel edge on its own.
-      const x0 = Math.max(0, x - span), x1 = Math.min(w - 1, x + span);
-      const y0 = Math.max(0, y - span), y1 = Math.min(h - 1, y + span);
-      const cross = Math.max(Math.min(gray[y * w + x0], gray[y * w + x1]), Math.min(gray[y0 * w + x], gray[y1 * w + x]),
-        Math.min(gray[y0 * w + x0], gray[y1 * w + x1]), Math.min(gray[y0 * w + x1], gray[y1 * w + x0])) - gray[i];
-      if (cross < Math.max(8, Math.min(22, drop * 0.28))) continue;
+      const variance = squares ? boxMean(squares, windowLeft, windowTop, windowRight, windowBottom) - mean ** 2 : 0;
+      const floor = adaptive ? Math.max(3, Math.min(9, Math.sqrt(Math.max(0, variance)) * 0.55)) : 8;
+      if (drop < floor * 0.8) continue;
+      // Each accepted sample must be a two-sided ridge. The larger window
+      // and probes in the second pass cover thicker and less sharp strokes.
+      cross ??= crossContrast(readGray, x, y, span);
+      if (cross < Math.max(floor, Math.min(22, drop * 0.28))) continue;
       if (original !== data) {
-        const read = (x: number, y: number) => {
-          const p = (y * w + x) * 4;
-          return luminance(original[p], original[p + 1], original[p + 2]);
-        };
-        const sourceContrast = Math.max(Math.min(read(x0, y), read(x1, y)), Math.min(read(x, y0), read(x, y1)),
-          Math.min(read(x0, y0), read(x1, y1)), Math.min(read(x1, y0), read(x0, y1))) - read(x, y);
         // Illumination correction may leave a narrow halo near a shadow step.
         // A real ink pixel must also have a (possibly very faint) source trace.
-        if (sourceContrast < 3) continue;
+        if (crossContrast(readSource, x, y, span) < 3) continue;
       }
       rawInk[i] = 1;
     }

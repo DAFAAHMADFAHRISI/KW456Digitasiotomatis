@@ -3,7 +3,7 @@ import { apiClient } from "./api/client";
 import { DigitizationPreview } from "./components/DigitizationPreview";
 import { InteractivePolygonOverlay } from "./components/InteractivePolygonOverlay";
 import { usePhotoConversion } from "./hooks/usePhotoConversion";
-import { computePixelArea, isDuplicateParcel, isPolygonValid, openRing, type ImagePoint } from "./utils/digitizingGeometry";
+import { computeCalibratedArea, computePixelArea, isDuplicateParcel, isPolygonValid, openRing, type ImagePoint } from "./utils/digitizingGeometry";
 import { createSnapGeometryCheck, createSnapIndex } from "./utils/polygonSnapping";
 import type {
   DetectedObjectItem,
@@ -69,6 +69,7 @@ type EditorSnapshot = {
 const EMPTY_HISTORY = { undo: [], redo: [] };
 const EMPTY_AREA_SETTINGS: AreaSettings = { areas: {}, locks: {}, calibration: null };
 const areaFormat = new Intl.NumberFormat("id-ID", { maximumFractionDigits: 2 });
+const traceCalibration = new URLSearchParams(window.location.search).get("digitasiTrace") === "1";
 const EMPTY_ATTRIBUTES: ParcelAttributes = {
   nama_pemilik: "", no_hak: "", nib: "", desa: "", kecamatan: "", keterangan: "",
 };
@@ -95,10 +96,26 @@ function AreaLockStatus({ locked }: { locked: boolean }) {
   return <span className="area-lock-status"><span aria-hidden="true">{locked ? "🔒" : "🔓"}</span> {locked ? "Terkunci" : "Tidak terkunci"}</span>;
 }
 
-function ParcelResults({ candidates, activeId, areaFactor, areas, locks }: {
+function ParcelResults({ candidates, activeId, areaFactor, areas, locks, referenceId }: {
   candidates: DetectedObjectItem[]; activeId: number | null; areaFactor: number;
   areas: AreaSettings["areas"]; locks: AreaSettings["locks"];
+  referenceId: number | null;
 }) {
+  const results = useMemo(() => candidates.map((parcel) => ({
+    parcel, calculated: computeCalibratedArea(parcel.pixel_points, areaFactor),
+  })), [candidates, areaFactor]);
+  useEffect(() => {
+    if (!traceCalibration || !results.length) return;
+    console.info("[digitasi:calibration]", JSON.stringify({
+      function: "computeCalibratedArea", model: "uniform-area", coordinateSource: "editor-original-image-px",
+      areaFactor, referenceId: referenceId === null ? null : `K${referenceId}`,
+      referenceAreaM2: referenceId === null ? null : areas[referenceId],
+      parcels: results.map(({ parcel, calculated }) => ({
+        id: `K${parcel.index}`, vertices: parcel.pixel_points, pixelArea: computePixelArea(parcel.pixel_points),
+        calculatedAreaM2: calculated, displayedArea: areaFormat.format(calculated),
+      })),
+    }));
+  }, [areaFactor, areas, referenceId, results]);
   return (
     <section className="card">
       <h2 className="section-heading">Hasil</h2>
@@ -114,9 +131,8 @@ function ParcelResults({ candidates, activeId, areaFactor, areas, locks }: {
             </tr>
           </thead>
           <tbody>
-            {candidates.map((c) => {
+            {results.map(({ parcel: c, calculated }) => {
               const official = areas[c.id];
-              const calculated = computePixelArea(c.pixel_points) * areaFactor;
               return <tr key={c.id}>
                 <td>{c.id === activeId ? <strong>K{c.index}</strong> : `K${c.index}`}</td>
                 <td className="text-right">{areaFormat.format(calculated)}</td>
@@ -156,8 +172,8 @@ export function App() {
   const [editorHistory, setEditorHistory] = useState<History<EditorSnapshot>>(EMPTY_HISTORY);
   const [projectedCrs, setProjectedCrs] = useState<string>("EPSG:23836");
   const [useCustomAnchor, setUseCustomAnchor] = useState<boolean>(false);
-  const [anchorX, setAnchorX] = useState<string>("238000");
-  const [anchorY, setAnchorY] = useState<string>("9228000");
+  const [anchorX, setAnchorX] = useState("");
+  const [anchorY, setAnchorY] = useState("");
   const [referencePixel, setReferencePixel] = useState<ImagePoint | null>(null);
 
   // Parcel attributes
@@ -206,7 +222,7 @@ export function App() {
   const calibrationParcel = candidates.find((c) => c.id === calibration?.parcelId);
   const referenceRemoved = calibration !== null && calibration.parcelId === null;
   const savedArea = activeCandidate ? savedAreasById[activeCandidate.id] : undefined;
-  const estimatedArea = activePixelArea * areaFactor;
+  const estimatedArea = computeCalibratedArea(activeCandidate?.pixel_points ?? EMPTY_POINTS, areaFactor);
   const areaDiff = savedArea === undefined ? null : computeAreaDiff(estimatedArea, savedArea);
   const areaDraft = activeCandidate ? areaDraftsById[activeCandidate.id] : undefined;
   const areaInput = areaDraft ?? String(savedArea ?? "");
@@ -339,9 +355,12 @@ export function App() {
   function handleUpdateActivePoints(nextPoints: ImagePoint[]): string | null {
     if (photoRequest.current) return "Tunggu hingga pemrosesan foto selesai.";
     if (!activeCandidate) return "Belum ada bidang aktif.";
+    if (!isPolygonValid(nextPoints)) return "Geometri bidang tidak valid.";
     const pixel_area = computePixelArea(nextPoints);
-    const settings = calibration?.parcelId === activeCandidate.id && savedArea !== undefined
-      ? { ...areaSettings, calibration: { ...calibration, areaFactor: savedArea / pixel_area } } : areaSettings;
+    const nextFactor = calibration?.parcelId === activeCandidate.id && savedArea !== undefined ? savedArea / pixel_area : null;
+    if (nextFactor !== null && (!Number.isFinite(nextFactor) || nextFactor <= 0)) return "Faktor skala luas tidak valid.";
+    const settings = nextFactor === null ? areaSettings
+      : { ...areaSettings, calibration: { parcelId: activeCandidate.id, areaFactor: nextFactor } };
     applyEditor({ ...editorSnapshot(), settings, candidates: candidates.map((item) =>
       item.id === activeCandidate.id ? { ...item, pixel_points: nextPoints, pixel_area } : item) });
     return null;
@@ -351,12 +370,9 @@ export function App() {
     if (photoRequest.current) throw new Error("Tunggu hingga pemrosesan foto selesai.");
     const pts = openRing(result);
     if (!isPolygonValid(pts)) throw new Error("Bidang tidak membentuk poligon yang valid.");
-    if (candidates.some((c) => {
-      const original = initialPointsMap[c.id];
-      return isDuplicateParcel(pts, c.pixel_points) || (original && original !== c.pixel_points && isDuplicateParcel(pts, original));
-    })) return "duplicate";
+    if (candidates.some((c) => isDuplicateParcel(pts, c.pixel_points))) return "duplicate";
     if (topologyIndex && !createSnapGeometryCheck(topologyIndex, [], null)(pts)) {
-      throw new Error("Bidang baru bertumpang tindih. Sesuaikan batas terlebih dahulu saat penguncian luas aktif.");
+      throw new Error("Bidang baru bertumpang tindih dengan bidang yang sudah ada.");
     }
     const [newItem] = createDetectedObjects([pts], [0.95], candidates);
     const next = [...candidates, newItem].sort((a, b) => a.id - b.id);
@@ -416,6 +432,7 @@ export function App() {
         })),
         reference_pixel: referencePixel,
         meters_per_pixel: scaleToUse,
+        area_scale_factor: areaFactor,
         projected_crs: projectedCrs,
         custom_filename: customFilename.trim() || DEFAULT_EXPORT_NAME,
         export_format: exportFormat,
@@ -521,7 +538,17 @@ export function App() {
                       imageHeight={photo.height}
                       onPick={async (point) => {
                         const result = await conversion.detect(point, candidates.map((parcel) => parcel.pixel_points));
-                        if (!result.rings.length) throw new Error("Batas bidang tidak cukup jelas atau sudah ditambahkan. Coba titik lain atau gambar manual.");
+                        if (!result.rings.length) {
+                          const message = {
+                            outside: "Klik di dalam foto untuk memilih bidang.",
+                            duplicate: "Bidang ini sudah ditambahkan. Klik bidang lain untuk melanjutkan.",
+                            overlap: "Bidang yang terdeteksi bertumpang tindih dengan bidang yang sudah ada.",
+                            invalid: "Kontur yang terdeteksi belum membentuk poligon bidang yang valid.",
+                            "weak-boundary": "Sebagian batas bidang tidak memiliki dukungan garis yang cukup.",
+                            "open-boundary": "Batas tertutup tidak ditemukan di sekitar titik yang dipilih.",
+                          };
+                          throw new Error(message[result.failure ?? "open-boundary"]);
+                        }
                         return result.rings[0];
                       }}
                       candidates={candidates}
@@ -545,7 +572,7 @@ export function App() {
                   </fieldset>
                 </div>
                 {referenceRemoved && <p className="caption-text" role="status">Acuan kalibrasi dihapus. Skala terakhir dipertahankan sampai Anda menetapkan acuan baru di Kalibrasi &amp; CRS.</p>}
-                <ParcelResults candidates={candidates} activeId={activeCandidate?.id ?? null} areaFactor={areaFactor} areas={savedAreasById} locks={areaLocks} />
+                 <ParcelResults candidates={candidates} activeId={activeCandidate?.id ?? null} areaFactor={areaFactor} areas={savedAreasById} locks={areaLocks} referenceId={calibration?.parcelId ?? null} />
               </div>
             )}
           </div>
@@ -642,7 +669,7 @@ export function App() {
                 <section className="card">
                   <h2 className="section-heading">2. Lokasi (opsional)</h2>
                   <p className="caption-text">
-                    Titik acuan piksel gambar: {referencePixel ? referencePixel.join(", ") : "—"}. Semua bidang memakai skala, CRS, dan titik acuan yang sama.
+                    Titik acuan piksel gambar: {referencePixel ? referencePixel.join(", ") : "—"}. Koordinat ekspor adalah penempatan perkiraan pada CRS pilihan. Satu titik acuan mengatur posisi tanpa mengoreksi orientasi atau perspektif foto.
                   </p>
 
                   <div className="field-block">
@@ -696,7 +723,7 @@ export function App() {
                   )}
                 </section>
 
-                <ParcelResults candidates={candidates} activeId={activeCandidate.id} areaFactor={areaFactor} areas={savedAreasById} locks={areaLocks} />
+                 <ParcelResults candidates={candidates} activeId={activeCandidate.id} areaFactor={areaFactor} areas={savedAreasById} locks={areaLocks} referenceId={calibration?.parcelId ?? null} />
 
                 <div>
                   <button
@@ -949,7 +976,7 @@ export function App() {
                       </li>
                     </ul>
                     <p className="caption-text">
-                      Koordinat dalam <strong>meter</strong> pada {projectedCrs}. DXF mencatat EPSG sebagai teks karena format ini tidak memiliki CRS GIS yang setara.
+                      Penempatan perkiraan dalam <strong>meter</strong> pada {projectedCrs}. Koordinat foto belum tergeoreferensi penuh; DXF mencatat EPSG sebagai teks.
                     </p>
                   </details>
                 </section>

@@ -33,10 +33,18 @@ export function openRing(points: ImagePoint[]) {
     : points;
 }
 
-export function computePixelArea(points: ImagePoint[]): number {
+export function signedPixelArea(points: ImagePoint[]): number {
   let sum = 0;
   for (let i = 1; i + 1 < points.length; i++) sum += cross(points[0], points[i], points[i + 1]);
-  return Math.abs(sum) / 2;
+  return sum / 2;
+}
+
+export function computePixelArea(points: ImagePoint[]): number {
+  return Math.abs(signedPixelArea(points));
+}
+
+export function computeCalibratedArea(points: ImagePoint[], areaFactor: number): number {
+  return computePixelArea(points) * areaFactor;
 }
 
 function segmentsIntersect(a: ImagePoint, b: ImagePoint, c: ImagePoint, d: ImagePoint) {
@@ -56,7 +64,9 @@ function backtracks(a: ImagePoint, b: ImagePoint, c: ImagePoint) {
 
 export function isPolygonValid(points: ImagePoint[]) {
   const n = points.length;
-  if (n < 3 || points.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y)) || computePixelArea(points) < 1) return false;
+  if (n < 3 || points.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y))) return false;
+  const area = computePixelArea(points);
+  if (!Number.isFinite(area) || area < 1) return false;
   for (let i = 0; i < n; i++) {
     const a = points[i];
     const b = points[(i + 1) % n];
@@ -158,6 +168,8 @@ export function polygonLabelPoint(points: ImagePoint[]): ImagePoint | null {
 }
 
 export function isDuplicateParcel(points: ImagePoint[], other: ImagePoint[]) {
+  points = openRing(points);
+  other = openRing(other);
   const area = computePixelArea(points);
   const otherArea = computePixelArea(other);
   if (!area || !otherArea || Math.min(area, otherArea) / Math.max(area, otherArea) < DIGITIZING.duplicateIoU) return false;
@@ -165,11 +177,19 @@ export function isDuplicateParcel(points: ImagePoint[], other: ImagePoint[]) {
   const [u1, v1, u2, v2] = bounds(other);
   if (x2 <= u1 || u2 <= x1 || y2 <= v1 || v2 <= y1) return false;
   if (!isPolygonValid(other)) return false;
-  const overlap = intersect(featureCollection([polygon([[...points, points[0]]]), polygon([[...other, other[0]]])]));
-  if (!overlap) return false;
+  try {
+    const overlap = polygonIntersectionArea(polygon([[...points, points[0]]]), polygon([[...other, other[0]]]));
+    return overlap / (area + otherArea - overlap) >= DIGITIZING.duplicateIoU;
+  } catch {
+    return false;
+  }
+}
+
+export function polygonIntersectionArea(a: ReturnType<typeof polygon>, b: ReturnType<typeof polygon>) {
+  const overlap = intersect(featureCollection([a, b]));
+  if (!overlap) return 0;
   const geometry = overlap.geometry;
   const polygons = geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
-  const overlapArea = polygons.reduce((sum, rings) => sum + rings.reduce((area, ring, index) =>
+  return polygons.reduce((sum, rings) => sum + rings.reduce((area, ring, index) =>
     area + (index ? -1 : 1) * computePixelArea(ring as ImagePoint[]), 0), 0);
-  return overlapArea / (area + otherArea - overlapArea) >= DIGITIZING.duplicateIoU;
 }

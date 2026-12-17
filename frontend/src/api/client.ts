@@ -34,6 +34,7 @@ export const apiClient = {
   },
 
   exportData: async (payload: BatchExportPayload): Promise<ExportResponse> => {
+    const trace = new URLSearchParams(window.location.search).get("digitasiTrace") === "1";
     if (isLocalBackend()) {
       let res: Response | undefined;
       try {
@@ -45,7 +46,12 @@ export const apiClient = {
       } catch (err) {
         if (!(err instanceof TypeError)) throw err;
       }
-      if (res?.ok && isJsonResponse(res)) return res.json();
+      if (res?.ok && isJsonResponse(res)) {
+        if (trace) console.info("[digitasi:export]", JSON.stringify({
+          source: "backend", function: res.headers.get("X-Digitasi-Export"), areaFactor: payload.area_scale_factor,
+        }));
+        return res.json();
+      }
       if (res && !res.ok && ![404, 405].includes(res.status)) {
         const err = await res.json().catch(() => null);
         const detail = err?.detail;
@@ -59,6 +65,9 @@ export const apiClient = {
       worker.onmessage = (e: MessageEvent<BrowserExportResult | { error: string }>) => {
         worker.terminate();
         if ("error" in e.data) { reject(new Error(e.data.error)); return; }
+        if (trace) console.info("[digitasi:export]", JSON.stringify({
+          source: "browser", function: "projectParcels", areaFactor: payload.area_scale_factor,
+        }));
         const { blob, ...file } = e.data;
         resolve({ ...file, download_url: URL.createObjectURL(blob) });
       };

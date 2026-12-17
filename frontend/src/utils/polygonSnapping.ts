@@ -1,6 +1,6 @@
-import { featureCollection, geojsonRbush, intersect, lineString, point, polygon } from "@turf/turf";
+import { geojsonRbush, lineString, point, polygon } from "@turf/turf";
 import {
-  bounds, computePixelArea, isPolygonValid, openRing, projectPointToSegment, type ImagePoint,
+  bounds, isPolygonValid, openRing, polygonIntersectionArea, projectPointToSegment, type ImagePoint,
 } from "./digitizingGeometry";
 
 type Parcel = { id: number; pixel_points: ImagePoint[] };
@@ -190,23 +190,15 @@ export function snapEdge(index: SnapIndex, raw: Segment, radius: number, exclude
 }
 
 /** Reject snaps that open shared borders or introduce or increase overlap. */
-export function createSnapGeometryCheck(index: SnapIndex, original: ImagePoint[], excludeId: number | null) {
+export function createSnapGeometryCheck(index: SnapIndex, original: ImagePoint[], excludeId: number | null,
+  { preservePointContacts = true } = {}) {
   const preserveBorders = preservesSharedBorders(index, original, excludeId);
   let preservePoints: ReturnType<typeof sharedPointContacts> | undefined;
   const before = isPolygonValid(original) ? polygon([[...original, original[0]]]) : null;
   const originalBox = before ? bounds(original) : null;
   const cached = new Map<number, number>();
-  type Shape = ReturnType<typeof polygon>;
-  function overlap(a: Shape, b: Shape) {
-    const result = intersect(featureCollection([a, b]));
-    if (!result) return 0;
-    const shape = result.geometry;
-    const polygons = shape.type === "Polygon" ? [shape.coordinates] : shape.coordinates;
-    return polygons.reduce((sum, rings) => sum + rings.reduce((area, ring, i) =>
-      area + (i ? -1 : 1) * computePixelArea(ring as ImagePoint[]), 0), 0);
-  }
   return (next: ImagePoint[]) => {
-    if (!preserveBorders(next) || !(preservePoints ??= sharedPointContacts(index, original, excludeId))(next)) return false;
+    if (!preserveBorders(next) || (preservePointContacts && !(preservePoints ??= sharedPointContacts(index, original, excludeId))(next))) return false;
     const box = bounds(next);
     const neighbors = index.polygons.search(box).features.filter(({ properties, bbox }) =>
       properties.id !== excludeId && (!bbox || boxesOverlap(box, bbox)));
@@ -218,10 +210,10 @@ export function createSnapGeometryCheck(index: SnapIndex, original: ImagePoint[]
         let previous = cached.get(id);
         if (previous === undefined) {
           const b = target.bbox;
-          previous = before && originalBox && (!b || boxesOverlap(originalBox, b)) ? overlap(before, target) : 0;
+          previous = before && originalBox && (!b || boxesOverlap(originalBox, b)) ? polygonIntersectionArea(before, target) : 0;
           cached.set(id, previous);
         }
-        return overlap(after, target) <= previous + 1e-6;
+        return polygonIntersectionArea(after, target) <= previous + 1e-6;
       });
     } catch {
       // If clipping cannot establish that this edit is safe, skip the snap.

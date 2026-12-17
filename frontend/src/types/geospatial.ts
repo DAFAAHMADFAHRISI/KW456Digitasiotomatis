@@ -84,6 +84,7 @@ export interface BatchExportPayload {
   parcels: ExportParcel[];
   reference_pixel: [number, number];
   meters_per_pixel: number;
+  area_scale_factor?: number;
   projected_crs: string;
   custom_filename: string;
   export_format: ExportFormat;
