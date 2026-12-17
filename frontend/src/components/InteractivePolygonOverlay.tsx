@@ -3,7 +3,7 @@ import { booleanPointInPolygon } from "@turf/turf";
 import { useDigitizingViewport } from "../hooks/useDigitizingViewport";
 import type { DetectedObjectItem } from "../types/geospatial";
 import {
-  canAppendVertex, closestEdge, computePixelArea, DIGITIZING as UI,
+  canAppendVertex, closestEdge, computeCalibratedArea, computePixelArea, DIGITIZING as UI,
   isPolygonValid, nearestVertex, polygonLabelPoint, samePoint, type ImagePoint,
 } from "../utils/digitizingGeometry";
 import { createSnapGeometryCheck, createSnapIndex, snapEdge, snapPoint, type SnapIndicator } from "../utils/polygonSnapping";
@@ -146,7 +146,7 @@ export function InteractivePolygonOverlay({
   const activeLabelPoint = useMemo(() => editMode !== "draw" && showFinalPolygon ? polygonLabelPoint(displayPoints) : null,
     [editMode, showFinalPolygon, displayPoints]);
   const displayPixelArea = useMemo(() => computePixelArea(displayPoints), [displayPoints]);
-  const estimatedArea = areaFactor === null ? null : displayPixelArea * areaFactor;
+  const estimatedArea = areaFactor === null ? null : computeCalibratedArea(displayPoints, areaFactor);
   const diffInfo = editMode !== "draw" && officialAreaM2 !== null && estimatedArea !== null
     ? computeAreaDiff(estimatedArea, officialAreaM2) : null;
   const sideLengthsM = useMemo(() => editMode !== "draw" && metersPerPixel !== null
@@ -499,19 +499,19 @@ export function InteractivePolygonOverlay({
       const index = vertexAt(pt);
       if (index >= 0) removeVertex(index);
     } else if (inImage(pt)) {
-      if (g.mode === "delete-parcel" && g.selectId !== undefined) {
+      if (g.mode === "delete-parcel" || g.mode === "pick") {
         const parcel = candidates.find(({ id }) => id === g.selectId);
-        if (parcel && booleanPointInPolygon(pt, {
+        const inside = parcel && booleanPointInPolygon(pt, {
           type: "Polygon", coordinates: [[...parcel.pixel_points, parcel.pixel_points[0]]],
-        }, { ignoreBoundary: true })) deletePolygon(parcel.id);
-      }
-      if (g.mode === "pick") {
-        if (g.selectId !== undefined) {
+        }, { ignoreBoundary: true });
+        if (g.mode === "delete-parcel") {
+          if (inside) deletePolygon(parcel.id);
+        } else if (inside) {
           pickRequest.current = null;
           setPicking(false);
           setError(null);
           setSavedMsg(null);
-          onSelectActiveId(g.selectId);
+          onSelectActiveId(parcel.id);
         } else void pickParcel(pt);
       }
       if (g.mode === "draw") {

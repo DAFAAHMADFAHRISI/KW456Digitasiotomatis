@@ -1,7 +1,7 @@
 import JSZip from "jszip";
 import proj4 from "proj4";
 import type { BatchExportPayload } from "../types/geospatial";
-import { computePixelArea, isPolygonValid } from "./digitizingGeometry";
+import { computeCalibratedArea, computePixelArea, isPolygonValid } from "./digitizingGeometry";
 
 const SAMPANG_LON = 113.2394;
 const SAMPANG_LAT = -7.1872;
@@ -55,6 +55,10 @@ export function* projectParcels(payload: BatchExportPayload): Generator<Projecte
       (anchor_x === null) !== (anchor_y === null) || (anchor_x !== null && ![anchor_x, anchor_y].every(Number.isFinite))) {
     throw new Error("CRS, skala, atau koordinat acuan tidak valid.");
   }
+  const areaScale = payload.area_scale_factor ?? scale ** 2;
+  if (!Number.isFinite(areaScale) || areaScale <= 0 || Math.abs(scale ** 2 / areaScale - 1) > 1e-12) {
+    throw new Error("Faktor skala luas tidak sesuai dengan skala panjang.");
+  }
   if (!payload.parcels.length) throw new Error("Pilih minimal satu bidang.");
   const [originX, originY] = anchor_x !== null && anchor_y !== null ? [anchor_x, anchor_y] : getProvisionalOriginSampang(crs);
   const ids = new Set<number>();
@@ -67,15 +71,22 @@ export function* projectParcels(payload: BatchExportPayload): Generator<Projecte
     ids.add(parcel_id);
     labels.add(id);
     const ring: Point[] = pixel_points.map(([px, py]) => [originX + (px - refX) * scale, originY - (py - refY) * scale]);
-    const area = computePixelArea(pixel_points) * (scale ** 2);
-    if (ring.some((p) => !p.every(Number.isFinite)) || !Number.isFinite(area * 100) || !area) throw new Error(`Hasil proyeksi ${id} tidak valid.`);
+    const area = computeCalibratedArea(pixel_points, areaScale);
+    // The source ring was validated in pixel units. Check the precision of
+    // its similarity transform without applying the editor's pixel tolerances in metres.
+    const projectedArea = computePixelArea(ring);
+    if (!Number.isFinite(projectedArea) || projectedArea <= 0 || !Number.isFinite(area) || area <= 0 ||
+        ring.some(([x, y], i) => x === ring[(i + 1) % ring.length][0] && y === ring[(i + 1) % ring.length][1]) ||
+        Math.abs(projectedArea - area) > Math.max(1e-6, area * 1e-9)) {
+      throw new Error(`Geometri ${id} tidak valid atau kehilangan presisi saat ekspor.`);
+    }
     if (official_area_m2 !== undefined && (!Number.isFinite(official_area_m2) || official_area_m2 <= 0)) {
       throw new Error(`Luas resmi ${id} tidak valid.`);
     }
     ring.push(ring[0]);
     const attrs = Object.fromEntries(Object.entries(parcel.attributes).map(([key, value]) => [key, value.trim()]).filter(([, value]) => value));
     yield { ring, properties: {
-      ...attrs, id, parcel_id, crs, luas_m2: area,
+      ...attrs, id, parcel_id, crs, geo_status: anchor_x === null ? "provisional_origin" : "single_anchor", luas_m2: area,
       ...(official_area_m2 === undefined ? {} : { luas_resmi_m2: official_area_m2 }),
     } };
   }
