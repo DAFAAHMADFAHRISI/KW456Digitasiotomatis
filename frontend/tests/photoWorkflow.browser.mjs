@@ -1,6 +1,6 @@
 // Run with Node 22+ against Vite and Chrome started with --remote-debugging-port=9331.
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,6 +8,7 @@ import JSZip from 'jszip';
 
 const debuggerUrl = process.env.CHROME_DEBUG_URL ?? 'http://127.0.0.1:9331';
 const appUrl = process.env.DIGITASI_TEST_URL ?? 'http://127.0.0.1:5173';
+const traceDir = process.env.DIGITASI_TRACE_DIR;
 const tab = await fetch(`${debuggerUrl}/json/new?about:blank`, { method: 'PUT' }).then((response) => response.json());
 const socket = new WebSocket(tab.webSocketDebuggerUrl);
 const pending = new Map();
@@ -15,6 +16,7 @@ const downloadDir = await mkdtemp(join(tmpdir(), 'parcel-browser-'));
 let sequence = 0;
 let dialogAction;
 const dialogs = [];
+const traces = [];
 socket.onmessage = ({ data }) => {
   const { id, result, error, method, params } = JSON.parse(data);
   if (id) {
@@ -28,6 +30,10 @@ socket.onmessage = ({ data }) => {
     dialogAction = undefined;
     dialogs.push(params.message);
     void send('Page.handleJavaScriptDialog', { accept: action === 'accept' });
+  }
+  if (method === 'Runtime.consoleAPICalled') {
+    const [tag, data] = params.args.map(({ value }) => value);
+    if (typeof tag === 'string' && tag.startsWith('[digitasi:')) traces.push({ tag, data: JSON.parse(data) });
   }
 };
 await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
@@ -54,7 +60,9 @@ async function until(fn, message) {
     if (value) return value;
     await delay(100);
   }
-  throw new Error(message);
+  const state = await evaluate(() => ({ status: document.querySelector('[role=status]')?.textContent,
+    error: document.querySelector('[role=alert]')?.textContent, requests: window.photoRequests?.slice(-2) }));
+  throw new Error(`${message}: ${JSON.stringify(state)}`);
 }
 
 const button = (text) => evaluate((label) => {
@@ -77,6 +85,28 @@ const table = () => evaluate(() => Object.fromEntries([...document.querySelector
   return [id, { estimated: Number(estimated.replaceAll('.', '').replace(',', '.')), official, lock }];
 })));
 const activeSelect = '.editor-controls-stack select';
+function geometryArea(ring) {
+  const [x, y] = ring[0];
+  return Math.abs(ring.slice(1, -1).reduce((sum, [ax, ay], i) => {
+    const [bx, by] = ring[i + 2];
+    return sum + (ax - x) * (by - y) - (ay - y) * (bx - x);
+  }, 0)) / 2;
+}
+
+async function saveCalibrationSnapshot(label, referenceArea, referenceId = 'K1') {
+  if (!traceDir) return;
+  const { data } = await until(() => traces.findLast(({ tag, data }) => tag === '[digitasi:calibration]' &&
+    data.referenceId === referenceId && data.referenceAreaM2 === referenceArea), 'waiting for runtime calibration trace');
+  const displayed = await table();
+  assert.equal(data.function, 'computeCalibratedArea');
+  assert.equal(data.coordinateSource, 'editor-original-image-px');
+  for (const parcel of data.parcels) {
+    assert.equal(displayed[parcel.id].estimated, Number(parcel.displayedArea.replaceAll('.', '').replace(',', '.')));
+  }
+  await writeFile(join(traceDir, `${label}.json`), JSON.stringify(data, null, 2));
+  return data;
+}
+
 const move = (type, x, y, extra = {}) => send('Input.dispatchMouseEvent', { type, x, y, ...extra });
 const setMode = (name) => evaluate((name) => {
   const mode = [...document.querySelectorAll('.radio-stack label')].find((label) => label.textContent.trim() === name);
@@ -125,11 +155,12 @@ async function vertexClick(index) {
   await move('mouseReleased', x, y, { button: 'right', clickCount: 1 });
 }
 
-async function choosePhoto(faint, shared = false) {
-  await evaluate(async (faint, shared) => {
+async function choosePhoto(faint, shared = false, scale = 1) {
+  await evaluate(async (faint, shared, scale) => {
     const canvas = document.createElement('canvas');
-    canvas.width = 600; canvas.height = 380;
+    canvas.width = 600 * scale; canvas.height = 380 * scale;
     const context = canvas.getContext('2d');
+    context.scale(scale, scale);
     context.fillStyle = faint ? '#e6e6e6' : '#fafafa';
     context.fillRect(0, 0, 600, 380);
     context.strokeStyle = faint ? '#dedede' : '#242424';
@@ -161,7 +192,7 @@ async function choosePhoto(faint, shared = false) {
     const input = document.querySelector('input[type=file]');
     input.files = transfer.files;
     input.dispatchEvent(new Event('change', { bubbles: true }));
-  }, faint, shared);
+  }, faint, shared, scale);
 }
 
 async function checkUpload(faint, shared = false) {
@@ -183,8 +214,64 @@ async function upload(faint) {
   await checkUpload(faint);
 }
 
+async function checkAdaptivePick() {
+  await evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 480; canvas.height = 360;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#e6e6e6';
+    ctx.fillRect(0, 0, 480, 360);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#686868';
+    ctx.strokeRect(45.5, 52.5, 129, 230);
+    ctx.strokeStyle = '#e0e0e0';
+    ctx.beginPath();
+    ctx.moveTo(175, 52.5); ctx.lineTo(261, 52.5);
+    ctx.moveTo(269, 52.5); ctx.lineTo(371.5, 52.5); ctx.lineTo(413.5, 117.5);
+    ctx.lineTo(358.5, 158.5); ctx.lineTo(408.5, 207.5); ctx.lineTo(380.5, 282.5); ctx.lineTo(175, 282.5);
+    ctx.stroke();
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([await new Promise((resolve) => canvas.toBlob(resolve))], 'batas-adaptif.png', { type: 'image/png' }));
+    const input = document.querySelector('input[type=file]');
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await until(async () => await evaluate(() => document.querySelector('.stage-svg')?.viewBox.baseVal.width === 480) &&
+    Object.keys(await table()).join() === 'K1', 'loading the adaptive pick fixture');
+  await button('Kalibrasi & CRS');
+  await change('#official-area', '1252');
+  await button('Simpan Luas K1');
+  await button('Digitasi Otomatis');
+  const before = (await polygons())[0];
+  const calibration = (await table()).K1;
+  await button('Pilih Bidang');
+  await imageClick(286.5, 140.5);
+  await until(async () => Object.keys(await table()).join() === 'K1,K2', 'recovering the adjacent parcel with one click');
+  const after = await polygons();
+  assert.deepEqual(after.find(({ id }) => id === '1'), before);
+  assert.deepEqual((await table()).K1, calibration);
+  assert.equal(after.find(({ id }) => id === '2').size, 7);
+  const truth = 1252 * 49582.5 / (129 * 230);
+  assert.ok(Math.abs((await table()).K2.estimated - truth) <= 2, JSON.stringify(await table()));
+  if (traceDir) {
+    const pick = traces.findLast(({ tag, data }) => tag === '[digitasi:detector]' && data.mode === 'pick')?.data;
+    assert.ok(pick?.attempts?.at(-1).accepted);
+    assert.ok(pick.attempts.length > 1);
+  }
+  console.log('Chrome adaptive one-click recovery passed: adjacent K2, fixed calibration, seven corners.');
+}
+
 try {
   await send('Page.enable');
+  let pageUrl = appUrl;
+  if (traceDir) {
+    await send('Runtime.enable');
+    await send('Network.enable');
+    await send('Network.setCacheDisabled', { cacheDisabled: true });
+    const url = new URL(appUrl);
+    url.searchParams.set('digitasiTrace', '1');
+    pageUrl = url.href;
+  }
   await send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir });
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 950, deviceScaleFactor: 1, mobile: false });
   await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${() => {
@@ -210,7 +297,7 @@ try {
       }
     };
   }})()` });
-  await send('Page.navigate', { url: appUrl });
+  await send('Page.navigate', { url: pageUrl });
   await until(() => evaluate(() => document.querySelector('input[type=file]') !== null), 'starting app');
   await evaluate(() => { window.holdDetection = 'peta-jelas.png'; });
   await choosePhoto(false);
@@ -347,6 +434,8 @@ try {
   assert.equal(features[0].properties.id, 'K2');
   assert.equal(features[0].properties.luas_resmi_m2, 1095.1234);
   assert.ok(Math.abs(features[0].properties.luas_m2 - 1089) < 5);
+  assert.equal(features[0].properties.geo_status, 'provisional_origin');
+  assert.ok(Math.abs(geometryArea(features[0].geometry.coordinates[0]) - features[0].properties.luas_m2) < 1e-6);
   await change('#export-format', 'dxf');
   await button('Unduh pilihan');
   const dxf = (await readExport('.dxf')).toString('utf8');
@@ -370,8 +459,10 @@ try {
     const geopackage = new DatabaseSync(join(downloadDir, 'hasil_digitasi.gpkg'), { readOnly: true });
     try {
       const { table_name } = geopackage.prepare("SELECT table_name FROM gpkg_contents WHERE data_type = 'features'").get();
-      const parcels = geopackage.prepare(`SELECT id FROM "${table_name.replaceAll('"', '""')}"`).all();
+      const parcels = geopackage.prepare(`SELECT id, luas_m2, geo_status FROM "${table_name.replaceAll('"', '""')}"`).all();
       assert.deepEqual(parcels.map(({ id }) => id), ['K2']);
+      assert.equal(parcels[0].geo_status, 'provisional_origin');
+      assert.ok(Math.abs(parcels[0].luas_m2 - features[0].properties.luas_m2) < 1e-9);
     } finally {
       geopackage.close();
     }
@@ -576,17 +667,170 @@ try {
   assert.equal(await evaluate(() => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Undo').disabled), true);
   console.log('Chrome parcel numbering passed: gap reuse, full reset, metadata and calibration isolation, history, labels, and export.');
 
-  if (process.env.DIGITASI_TEST_RASTER) {
+  await checkAdaptivePick();
+  await choosePhoto(false, false, 4);
+  await until(() => evaluate(() => document.querySelector('.stage-svg')?.viewBox.baseVal.width === 2400), 'loading native-resolution fixture');
+  const large = Object.fromEntries((await polygons()).map(({ id, text }) => [id, text.split(' ').map((p) => p.split(',').map(Number))]));
+  assert.deepEqual(Object.keys(large), ['1', '2', '3'], 'large-photo map labels must not become parcels');
+  const expectedCorners = [[202, 210], [682, 210], [682, 610], [202, 610]];
+  assert.equal(large['1'].length, expectedCorners.length);
+  for (const [x, y] of expectedCorners) {
+    assert.ok(large['1'].some(([u, v]) => Math.hypot(x - u, y - v) < 0.5), JSON.stringify(large['1']));
+  }
+  await button('Kalibrasi & CRS');
+  await change('#official-area', '1252');
+  await button('Simpan Luas K1');
+  const nativePrediction = (await table()).K2.estimated;
+  assert.ok(Math.abs(nativePrediction - 1252 * 121 * 90 / (120 * 100)) < 0.2, JSON.stringify({ nativePrediction, large }));
+  console.log('Chrome large-photo native corner localization and calibration passed.');
+  if (traceDir) {
+    const detector = traces.findLast(({ tag }) => tag === '[digitasi:detector]')?.data;
+    assert.equal(detector?.algorithm, 'adaptive-boundary-v1');
+    assert.deepEqual(detector.sourceSize, [2400, 1520]);
+    assert.ok(detector.workingSize[0] < detector.sourceSize[0]);
+    assert.equal(detector.fitRaster, 'original-pixels');
+    assert.equal(detector.reusedDetection, false);
+    const traceExport = traces.findLast(({ tag }) => tag === '[digitasi:export]')?.data;
+    const expectedExport = process.env.DIGITASI_TEST_BACKEND ? 'backend' : 'browser';
+    assert.equal(traceExport?.source, expectedExport);
+    assert.equal(traceExport.function, expectedExport === 'backend' ? 'export_parcel_batch:uniform-area-v1' : 'projectParcels');
+    const state = await evaluate(async () => ({
+      scripts: [...document.scripts].filter(({ src }) => src).map(({ src }) => src),
+      serviceWorkers: (await navigator.serviceWorker?.getRegistrations())?.length ?? 0,
+      localStorageKeys: Object.keys(localStorage), sessionStorageKeys: Object.keys(sessionStorage),
+    }));
+    console.log('Runtime audit:', JSON.stringify({ ...state, detector, export: traceExport }));
+    const automatic = await saveCalibrationSnapshot('synthetic-auto', 1252);
+
+    await button('Export Data');
+    await change('#export-format', 'geojson');
+    await change('#export-filename', 'diagnostic_auto');
+    await button('Unduh semua bidang');
+    const exported = await readExport('.geojson', 'diagnostic_auto');
+    const { features } = JSON.parse(exported);
+    for (const { id, calculatedAreaM2 } of automatic.parcels) {
+      const feature = features.find(({ properties }) => properties.id === id);
+      assert.equal(feature.properties.luas_m2, calculatedAreaM2);
+      assert.ok(Math.abs(geometryArea(feature.geometry.coordinates[0]) - calculatedAreaM2) < 1e-6);
+    }
+    await writeFile(join(traceDir, 'synthetic-auto.geojson'), exported);
+    await change('#export-format', 'dxf');
+    await button('Unduh semua bidang');
+    await writeFile(join(traceDir, 'synthetic-auto.dxf'), await readExport('.dxf', 'diagnostic_auto'));
+
+    await button('Digitasi Otomatis');
+    await change(activeSelect, '1');
+    await setMode('Geser vertex / sisi');
+    await vertexClick(0);
+    assert.equal((await polygons()).find(({ id }) => id === '1').size, 3);
+    const edited = await saveCalibrationSnapshot('synthetic-reference-edited', 1252);
+    assert.notEqual(edited.areaFactor, automatic.areaFactor);
+    const editedReference = edited.parcels.find(({ id }) => id === 'K1');
+    assert.equal(edited.areaFactor, 1252 / editedReference.pixelArea);
+    assert.deepEqual(edited.parcels.find(({ id }) => id === 'K2').vertices,
+      automatic.parcels.find(({ id }) => id === 'K2').vertices);
+    await button('Undo');
+    assert.deepEqual(await saveCalibrationSnapshot('synthetic-reference-restored', 1252), automatic);
+
+    // Keep the same loaded photo; replace the rings with editor clicks on
+    // the known stroke centres. Mouse input is quantized in display pixels.
+    dialogAction = 'accept';
+    await button('Hapus Bidang');
+    await button('Hapus Bidang');
+    await button('Hapus Bidang');
+    assert.deepEqual(await table(), {});
+    await drawRectangle(202, 210, 480, 400);
+    await drawRectangle(898, 210, 484, 360);
+    await button('Kalibrasi & CRS');
+    await change('#calibration-parcel', '1');
+    await change('#official-area', '1252');
+    await button('Simpan Luas K1');
+    const manual = await saveCalibrationSnapshot('synthetic-manual', 1252);
+    assert.notEqual(manual.areaFactor, automatic.areaFactor, 'new reference vertices must update the scale');
+    const photo = await evaluate(async () => {
+      const reader = new FileReader();
+      return new Promise((resolve, reject) => {
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(new Blob([window.originalPhoto], { type: 'image/png' }));
+      });
+    });
+    const panels = [['Otomatis', automatic], ['Manual', manual]].map(([caption, snapshot]) => {
+      const rings = snapshot.parcels.filter(({ id }) => id === 'K1' || id === 'K2');
+      const outlines = rings.map(({ vertices }) => `<polygon points="${vertices.map((p) => p.join(',')).join(' ')}"/>`).join('');
+      return `<figure><figcaption>${caption}</figcaption><div><svg viewBox="0 0 2400 1520">${outlines}</svg></div></figure>`;
+    }).join('\n');
+    await writeFile(join(traceDir, 'synthetic-overlay.html'), `<!doctype html><html lang="id"><meta charset="utf-8"><title>Uji batas bidang</title>
+<style>body{font:16px system-ui}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}figure{margin:1rem}figure div{background:url('${photo}') center / 100% 100%}svg{display:block;width:100%}polygon{fill:none;stroke:#0078d7;stroke-width:1;vector-effect:non-scaling-stroke}</style>
+<p>Foto sintetis yang sama. Garis biru menunjukkan K1 dan K2 dari editor.</p><main>${panels}</main></html>`);
+    await writeFile(join(traceDir, 'runtime.json'), JSON.stringify({ ...state, traces }, null, 2));
+  }
+
+  const realPhoto = process.env.DIGITASI_CAD_PHOTO;
+  const extraRaster = realPhoto ?? process.env.DIGITASI_TEST_RASTER;
+  if (extraRaster) {
     await button('Digitasi Otomatis');
     const previousUrl = await evaluate(() => document.querySelector('.stage-img')?.src);
     const { root } = await send('DOM.getDocument');
     const { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type=file]' });
-    await send('DOM.setFileInputFiles', { nodeId, files: [resolve(process.env.DIGITASI_TEST_RASTER)] });
+    const start = performance.now();
+    await send('DOM.setFileInputFiles', { nodeId, files: [resolve(extraRaster)] });
     await until(() => evaluate((previousUrl) => {
       const image = document.querySelector('.stage-img');
       return image?.naturalWidth && image.src !== previousUrl;
     }, previousUrl), 'loading additional fixture');
-    console.log('Additional raster vertices:', (await polygons()).map(({ size }) => size).sort((a, b) => a - b));
+    await until(async () => (await polygons()).length > 0, 'detecting additional parcels');
+    const processingMs = performance.now() - start;
+    const rasterPolygons = await polygons();
+    console.log('Additional raster vertices:', rasterPolygons.map(({ size }) => size).sort((a, b) => a - b));
+    if (process.env.DIGITASI_OVERLAY_PATH) {
+      const { width, height } = await evaluate(() => {
+        const { width, height } = document.querySelector('.stage-svg').viewBox.baseVal;
+        return { width, height };
+      });
+      const source = await readFile(extraRaster);
+      const imageUrl = `data:application/octet-stream;base64,${source.toString('base64')}`;
+      const overlay = rasterPolygons.map(({ id, text }) => {
+        const [x, y] = text.split(' ')[0].split(',');
+        return `<polygon points="${text}"/><text x="${x}" y="${y}">K${id}</text>`;
+      }).join('\n');
+      await writeFile(process.env.DIGITASI_OVERLAY_PATH, `<!doctype html><meta charset="utf-8"><title>Overlay batas bidang</title>
+<style>main{display:grid;width:min(100%,${width}px)}img,svg{grid-area:1/1;width:100%}polygon{fill:none;stroke:#0087dc;stroke-width:1.5;vector-effect:non-scaling-stroke}text{font:16px sans-serif;fill:#0061a4;paint-order:stroke;stroke:white;stroke-width:3px}</style>
+<main><img src="${imageUrl}" alt="Foto sumber"/><svg viewBox="0 0 ${width} ${height}">${overlay}</svg></main>`);
+    }
+    if (realPhoto) {
+      await button('Kalibrasi & CRS');
+      const ids = new Set(rasterPolygons.map(({ id }) => id));
+      const referenceId = process.env.DIGITASI_CAD_REFERENCE_ID;
+      const targetId = process.env.DIGITASI_CAD_TARGET_ID;
+      assert.ok(ids.has(referenceId) && ids.has(targetId) && referenceId !== targetId,
+        'Match the overlay to the CAD before setting DIGITASI_CAD_REFERENCE_ID and DIGITASI_CAD_TARGET_ID to distinct editor numbers.');
+      const referenceLabel = `K${referenceId}`;
+      const targetLabel = `K${targetId}`;
+      await change('#calibration-parcel', referenceId);
+      await change('#official-area', '1252');
+      await button(`Simpan Luas ${referenceLabel}`);
+      const calibrated = await table();
+      assert.equal(calibrated[targetLabel].official, '—');
+      const actualTrace = await saveCalibrationSnapshot('cad-auto', 1252, referenceLabel);
+      await button('Export Data');
+      await change('#export-format', 'geojson');
+      await change('#export-filename', 'evaluasi_cad');
+      await button('Unduh semua bidang');
+      const dataset = JSON.parse(await readExport('.geojson', 'evaluasi_cad'));
+      assert.equal(dataset.crs.properties.name, 'EPSG:23836');
+      const k2 = dataset.features.find(({ properties }) => properties.id === targetLabel);
+      const predicted = k2.properties.luas_m2;
+      const error = Math.abs(predicted - 1089);
+      assert.ok(Math.abs(calibrated[targetLabel].estimated - predicted) <= 0.005000001);
+      assert.ok(Math.abs(geometryArea(k2.geometry.coordinates[0]) - predicted) < 1e-6);
+      if (actualTrace) assert.ok(Math.abs(actualTrace.parcels.find(({ id }) => id === targetLabel).calculatedAreaM2 - predicted) < 1e-6);
+      if (traceDir) await writeFile(join(traceDir, 'cad-runtime.json'), JSON.stringify(traces, null, 2));
+      console.log('AutoCAD K2:', { referenceLabel, targetLabel, predicted, error, relativePct: error / 1089 * 100,
+        previousPrediction: 1114.88, previousError: 25.88, processingMs,
+        vertices: k2.geometry.coordinates[0].length - 1 });
+      assert.ok(error <= 2, `AutoCAD K2 absolute error: ${error} m² (target ≤2 m²)`);
+    }
   }
 } finally {
   socket.close();

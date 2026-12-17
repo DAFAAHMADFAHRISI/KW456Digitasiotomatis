@@ -60,6 +60,29 @@ def get_provisional_origin(target_projected_crs: str = "EPSG:23836") -> Tuple[fl
     return float(x), float(y)
 
 
+def _metric_crs(value: str) -> CRS:
+    crs = CRS.from_user_input(value)
+    if not crs.is_projected or any(axis.unit_conversion_factor != 1 for axis in crs.axis_info):
+        raise ValueError("Gunakan CRS proyeksi dengan satuan meter.")
+    return crs
+
+
+def calibrated_area(points: List[Tuple[float, float]], factor: float) -> float:
+    if len(points) < 3:
+        return 0.0
+    x, y = points[0]
+    twice_area = math.fsum((ax - x) * (by - y) - (ay - y) * (bx - x)
+                          for (ax, ay), (bx, by) in zip(points[1:], points[2:]))
+    return abs(twice_area) / 2 * factor
+
+
+def _check_projected_area(poly: Polygon, area: float, label: str) -> None:
+    if not poly.is_valid or not poly.area or not math.isfinite(area) or area <= 0 or not math.isclose(
+        poly.area, area, rel_tol=1e-9, abs_tol=1e-6
+    ):
+        raise ValueError(f"Geometri {label} tidak valid atau kehilangan presisi saat ekspor.")
+
+
 def pixels_to_projected_polygon(
     pixel_points: List[Tuple[float, float]],
     meters_per_pixel: float = 0.25,
@@ -68,7 +91,7 @@ def pixels_to_projected_polygon(
     anchor_y: Optional[float] = None,
     reference_pixel: Optional[Tuple[float, float]] = None,
 ) -> Polygon:
-    """Convert pixel polygon vertices into a Shapely Polygon in projected meters."""
+    """Place an image polygon on a projected grid at a common uniform scale."""
     if len(pixel_points) < 3:
         raise ValueError("Minimal 3 titik poligon.")
 
@@ -118,11 +141,17 @@ def export_parcel_batch(
     anchor_x: Optional[float],
     anchor_y: Optional[float],
     extra_output_dir: Path,
+    area_scale_factor: Optional[float] = None,
 ) -> CadExportResult:
     """Export one dataset, using a common pixel origin for all its polygons."""
-    crs = CRS.from_user_input(target_projected_crs)
-    if not crs.is_projected or any(axis.unit_conversion_factor != 1 for axis in crs.axis_info):
-        raise ValueError("Gunakan CRS proyeksi dengan satuan meter.")
+    crs = _metric_crs(target_projected_crs)
+    square = meters_per_pixel * meters_per_pixel
+    factor = square if area_scale_factor is None else area_scale_factor
+    if meters_per_pixel <= 0 or not math.isfinite(factor) or factor <= 0 or not math.isclose(square, factor, rel_tol=1e-12):
+        raise ValueError("Faktor skala luas tidak sesuai dengan skala panjang.")
+    if (anchor_x is None) != (anchor_y is None):
+        raise ValueError("Isi kedua koordinat titik acuan.")
+    source = "provisional_origin" if anchor_x is None else "single_anchor"
     if anchor_x is None or anchor_y is None:
         anchor_x, anchor_y = get_provisional_origin(target_projected_crs)
 
@@ -139,15 +168,8 @@ def export_parcel_batch(
                 parcel.pixel_points, meters_per_pixel, target_projected_crs,
                 anchor_x, anchor_y, reference_pixel,
             )
-            points = parcel.pixel_points
-            origin_x, origin_y = points[0]
-            twice_pixel_area = math.fsum(
-                (x - origin_x) * (next_y - origin_y) - (y - origin_y) * (next_x - origin_x)
-                for (x, y), (next_x, next_y) in zip(points, points[1:] + points[:1])
-            )
-            area_m2 = abs(twice_pixel_area) / 2 * meters_per_pixel * meters_per_pixel
-            if not poly.is_valid or not math.isfinite(area_m2) or not area_m2 or not poly.area:
-                raise ValueError(f"Geometri {parcel.k_id} tidak valid.")
+            area_m2 = calibrated_area(parcel.pixel_points, factor)
+            _check_projected_area(poly, area_m2, parcel.k_id)
             attrs = {k: v.strip() for k, v in parcel.attributes.items() if v.strip()}
             if export_format == "shapefile":
                 for key, value in attrs.items():
@@ -157,7 +179,7 @@ def export_parcel_batch(
                 raise ValueError(f"Luas resmi {parcel.k_id} tidak valid.")
             yield poly, {
                 **attrs, "id": parcel.k_id, "parcel_id": parcel.parcel_id,
-                "crs": target_projected_crs,
+                "crs": target_projected_crs, "geo_status": source,
                 "luas_m2": area_m2,
                 **({"luas_resmi_m2": parcel.official_area_m2} if parcel.official_area_m2 is not None else {}),
             }
@@ -226,7 +248,7 @@ def _escape_mtext(value: str) -> str:
 
 
 def export_parcel_data(
-    pixel_points: List[Tuple[int, int]],
+    pixel_points: List[Tuple[float, float]],
     export_format: str,
     output_dir: Path,
     filename_stem: str,
@@ -244,6 +266,9 @@ def export_parcel_data(
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     fmt = export_format.lower().strip()
+    _metric_crs(target_projected_crs)
+    if (anchor_x is None) != (anchor_y is None):
+        raise ValueError("Isi kedua koordinat titik acuan.")
     poly = pixels_to_projected_polygon(
         pixel_points=pixel_points,
         meters_per_pixel=meters_per_pixel,
@@ -251,6 +276,9 @@ def export_parcel_data(
         anchor_x=anchor_x,
         anchor_y=anchor_y,
     )
+    area = calibrated_area(pixel_points, meters_per_pixel * meters_per_pixel)
+    _check_projected_area(poly, area, "K1")
+    source = "provisional_origin" if anchor_x is None else "single_anchor"
 
     clean_attrs: Dict[str, object] = {}
     if attributes:
@@ -269,7 +297,7 @@ def export_parcel_data(
         props = {
             "id": "K1",
             "crs": target_projected_crs,
-            "luas_m2": round(float(poly.area), 2),
+            "luas_m2": area, "geo_status": source,
             **clean_attrs,
         }
         fc = {
@@ -295,7 +323,7 @@ def export_parcel_data(
 
     if fmt in ("shapefile", "shp", "zip"):
         zip_path = output_dir / f"{filename_stem}_shp.zip"
-        row = {"id": "K1", "luas_m2": round(float(poly.area), 2), **clean_attrs}
+        row = {"id": "K1", "luas_m2": area, "geo_status": source, **clean_attrs}
         gdf = gpd.GeoDataFrame([row], geometry=[poly], crs=target_projected_crs)
         with tempfile.TemporaryDirectory() as tmpdir:
             shp_path = Path(tmpdir) / f"{filename_stem}.shp"
@@ -311,7 +339,7 @@ def export_parcel_data(
 
     if fmt in ("geopackage", "gpkg"):
         gpkg_path = output_dir / f"{filename_stem}.gpkg"
-        row = {"id": "K1", "luas_m2": round(float(poly.area), 2), **clean_attrs}
+        row = {"id": "K1", "luas_m2": area, "geo_status": source, **clean_attrs}
         gdf = gpd.GeoDataFrame([row], geometry=[poly], crs=target_projected_crs)
         gdf.to_file(str(gpkg_path), driver="GPKG", layer="bidang_tanah")
         _mirror_to_extra(gpkg_path)
@@ -330,14 +358,11 @@ def export_parcel_data(
             ext_pts, close=True, dxfattribs={"layer": "PARCEL_BOUNDARY", "color": 5}
         )
 
-        if clean_attrs:
-            centroid = poly.centroid
-            lines = [f"{k}: {v}" for k, v in clean_attrs.items()]
-            mtext = msp.add_mtext(
-                "\\P".join(lines),
-                dxfattribs={"layer": "PARCEL_INFO", "char_height": max(0.6, (poly.area ** 0.5) * 0.04)},
-            )
-            mtext.set_location((centroid.x, centroid.y))
+        properties = {**clean_attrs, "id": "K1", "crs": target_projected_crs, "geo_status": source, "luas_m2": area}
+        lines = [f"{key}: {_escape_mtext(str(value))}" for key, value in properties.items()]
+        msp.add_mtext("\\P".join(lines), dxfattribs={
+            "layer": "PARCEL_INFO", "char_height": max(0.6, (poly.area ** 0.5) * 0.04),
+        }).set_location((poly.centroid.x, poly.centroid.y))
 
         dxf_path = output_dir / f"{filename_stem}.dxf"
         _save_parcel_dxf(doc, dxf_path)
@@ -444,15 +469,13 @@ def export_polygon_to_cad(
 
 
 def compute_metric_stats(
-    pixel_points: List[Tuple[int, int]],
+    pixel_points: List[Tuple[float, float]],
     meters_per_pixel: float = 0.25,
 ) -> Tuple[float, float]:
     """Compute approximate area (m^2) and perimeter (m) from calibrated pixel points."""
     if len(pixel_points) < 3:
         return 0.0, 0.0
-    metric_pts = [(x * meters_per_pixel, y * meters_per_pixel) for x, y in pixel_points]
-    poly = Polygon(metric_pts)
-    return round(float(poly.area), 2), round(float(poly.length), 2)
+    return calibrated_area(pixel_points, meters_per_pixel * meters_per_pixel), Polygon(pixel_points).length * meters_per_pixel
 
 
 def geojson_from_pixels(
