@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { apiClient } from "./api/client";
+import kantahSampangLogo from "./assets/kantah-sampang.png";
 import { DigitizationPreview } from "./components/DigitizationPreview";
 import { InteractivePolygonOverlay } from "./components/InteractivePolygonOverlay";
 import { usePhotoConversion } from "./hooks/usePhotoConversion";
@@ -86,9 +87,11 @@ function createDetectedObjects(rings: ImagePoint[][], support: number[], existin
   return rings.map((pixel_points, i) => {
     while (usedIds.has(nextId)) nextId++;
     const id = nextId++;
-    return { id, index: id, object_type: "land_parcel", confidence_score: support[i], pixel_points,
+    return {
+      id, index: id, object_type: "land_parcel", confidence_score: support[i], pixel_points,
       pixel_area: computePixelArea(pixel_points), area_sqm: 0, perimeter_m: 0,
-      geojson: { type: "Polygon", coordinates: [[]] }, validation_status: "ready" };
+      geojson: { type: "Polygon", coordinates: [[]] }, validation_status: "ready"
+    };
   });
 }
 
@@ -244,8 +247,10 @@ export function App() {
   }
 
   function editorSnapshot(): EditorSnapshot {
-    return { candidates, activeId, settings: areaSettings, initialPoints: initialPointsMap, attributes: attributesById,
-      areaDrafts: areaDraftsById, lockDrafts, exportSelection, referencePixel };
+    return {
+      candidates, activeId, settings: areaSettings, initialPoints: initialPointsMap, attributes: attributesById,
+      areaDrafts: areaDraftsById, lockDrafts, exportSelection, referencePixel
+    };
   }
 
   function restoreEditor(snapshot: EditorSnapshot) {
@@ -361,8 +366,10 @@ export function App() {
     if (nextFactor !== null && (!Number.isFinite(nextFactor) || nextFactor <= 0)) return "Faktor skala luas tidak valid.";
     const settings = nextFactor === null ? areaSettings
       : { ...areaSettings, calibration: { parcelId: activeCandidate.id, areaFactor: nextFactor } };
-    applyEditor({ ...editorSnapshot(), settings, candidates: candidates.map((item) =>
-      item.id === activeCandidate.id ? { ...item, pixel_points: nextPoints, pixel_area } : item) });
+    applyEditor({
+      ...editorSnapshot(), settings, candidates: candidates.map((item) =>
+        item.id === activeCandidate.id ? { ...item, pixel_points: nextPoints, pixel_area } : item)
+    });
     return null;
   }
 
@@ -376,8 +383,10 @@ export function App() {
     }
     const [newItem] = createDetectedObjects([pts], [0.95], candidates);
     const next = [...candidates, newItem].sort((a, b) => a.id - b.id);
-    applyEditor({ ...editorSnapshot(), candidates: next, activeId: newItem.id,
-      initialPoints: { ...initialPointsMap, [newItem.id]: pts }, referencePixel: referencePixel ?? pts[0] });
+    applyEditor({
+      ...editorSnapshot(), candidates: next, activeId: newItem.id,
+      initialPoints: { ...initialPointsMap, [newItem.id]: pts }, referencePixel: referencePixel ?? pts[0]
+    });
     return "added";
   }
 
@@ -401,12 +410,14 @@ export function App() {
       areas: withoutParcel(savedAreasById, removedId), locks: withoutParcel(areaLocks, removedId),
       calibration: isReference ? { ...calibration, parcelId: null } : calibration,
     };
-    applyEditor({ candidates: remaining, activeId: activeCandidate?.id === removedId ? remaining[0]?.id ?? null : activeId,
+    applyEditor({
+      candidates: remaining, activeId: activeCandidate?.id === removedId ? remaining[0]?.id ?? null : activeId,
       initialPoints: withoutParcel(initialPointsMap, removedId), attributes: withoutParcel(attributesById, removedId),
       settings,
       areaDrafts: withoutParcel(areaDraftsById, removedId), lockDrafts: withoutParcel(lockDrafts, removedId),
       exportSelection: clearAll || exportSelection === null ? null : new Set([...exportSelection].filter((id) => id !== removedId)),
-      referencePixel: clearAll ? null : referencePixel });
+      referencePixel: clearAll ? null : referencePixel
+    });
     return true;
   }
 
@@ -460,12 +471,10 @@ export function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand-box">
-          <div className="brand-icon" aria-hidden="true">
-            KS
-          </div>
+          <img className="brand-icon" src={kantahSampangLogo} alt="" width={34} height={34} />
           <div>
             <div className="brand-title">Kantah Sampang</div>
-            <div className="brand-sub">Digitasi bidang tanah</div>
+            <div className="brand-sub">Digitasi Otomatis Bidang Tanah</div>
           </div>
         </div>
 
@@ -572,7 +581,7 @@ export function App() {
                   </fieldset>
                 </div>
                 {referenceRemoved && <p className="caption-text" role="status">Acuan kalibrasi dihapus. Skala terakhir dipertahankan sampai Anda menetapkan acuan baru di Kalibrasi &amp; CRS.</p>}
-                 <ParcelResults candidates={candidates} activeId={activeCandidate?.id ?? null} areaFactor={areaFactor} areas={savedAreasById} locks={areaLocks} referenceId={calibration?.parcelId ?? null} />
+                <ParcelResults candidates={candidates} activeId={activeCandidate?.id ?? null} areaFactor={areaFactor} areas={savedAreasById} locks={areaLocks} referenceId={calibration?.parcelId ?? null} />
               </div>
             )}
           </div>
@@ -624,16 +633,16 @@ export function App() {
                     <label className="field-label" htmlFor="official-area">Luas resmi {activeIndexLabel} (m²)</label>
                     <div className="parcel-area-form">
                       <div className="stepper-input-row">
-                         <input id="official-area" type="number" inputMode="decimal" step="any" min="0"
-                           className="form-input stepper-input" value={areaInput} required disabled={locked && lockRequested} onChange={(e) => setAreaDraft(e.target.value)} />
+                        <input id="official-area" type="number" inputMode="decimal" step="any" min="0"
+                          className="form-input stepper-input" value={areaInput} required disabled={locked && lockRequested} onChange={(e) => setAreaDraft(e.target.value)} />
                         <button type="button" className="stepper-btn" aria-label="Kurangi luas 10 meter persegi"
-                           disabled={locked && lockRequested} onClick={() => setAreaDraft(String(Math.max(1, enteredArea - 10)))}>−</button>
+                          disabled={locked && lockRequested} onClick={() => setAreaDraft(String(Math.max(1, enteredArea - 10)))}>−</button>
                         <button type="button" className="stepper-btn" aria-label="Tambah luas 10 meter persegi"
-                           disabled={locked && lockRequested} onClick={() => setAreaDraft(String(enteredArea + 10))}>+</button>
+                          disabled={locked && lockRequested} onClick={() => setAreaDraft(String(enteredArea + 10))}>+</button>
                       </div>
-                       <button type="submit" className="primary-btn" disabled={!canSaveArea}>
-                         {referenceRemoved ? `Tetapkan ${activeIndexLabel} sebagai acuan` : `Simpan Luas ${activeIndexLabel}`}
-                       </button>
+                      <button type="submit" className="primary-btn" disabled={!canSaveArea}>
+                        {referenceRemoved ? `Tetapkan ${activeIndexLabel} sebagai acuan` : `Simpan Luas ${activeIndexLabel}`}
+                      </button>
                     </div>
                     <label className="radio-option" style={{ marginTop: 12 }}>
                       <input type="checkbox" checked={lockRequested}
@@ -648,20 +657,20 @@ export function App() {
                   </p>
                   <div className="scale-readout">
                     Skala bersama: <strong>{scaleToUse.toFixed(5)} m/px</strong>
-                     {calibrationParcel ? ` · Acuan K${calibrationParcel.index}` : calibration
-                        ? " · Skala terakhir dipertahankan; tetapkan acuan baru jika diperlukan."
-                       : " (bawaan, belum dikalibrasi)"}
+                    {calibrationParcel ? ` · Acuan K${calibrationParcel.index}` : calibration
+                      ? " · Skala terakhir dipertahankan; tetapkan acuan baru jika diperlukan."
+                      : " (bawaan, belum dikalibrasi)"}
                   </div>
-                   <p className="caption-text">Luas resmi pertama menetapkan skala bersama. Luas resmi berikutnya dapat dibandingkan dengan hasil hitung. Kunci melindungi nilai yang tersimpan.</p>
+                  <p className="caption-text">Luas resmi pertama menetapkan skala bersama. Luas resmi berikutnya dapat dibandingkan dengan hasil hitung. Kunci melindungi nilai yang tersimpan.</p>
                   <div className="area-lock-actions">
-                     <button type="button" className="secondary-btn" disabled={uploading || exporting || !Object.keys(savedAreasById).some((id) => areaLocks[Number(id)] === undefined)}
+                    <button type="button" className="secondary-btn" disabled={uploading || exporting || !Object.keys(savedAreasById).some((id) => areaLocks[Number(id)] === undefined)}
                       onClick={() => setAllAreaLocks(true)}>Kunci semua luas tersimpan</button>
-                     <button type="button" className="secondary-btn" disabled={uploading || exporting || !hasLocks}
+                    <button type="button" className="secondary-btn" disabled={uploading || exporting || !hasLocks}
                       onClick={() => setAllAreaLocks(false)}>Buka semua kunci</button>
-                     <button type="button" className="secondary-btn" disabled={!editorHistory.undo.length}
-                       onClick={() => playEditorHistory("undo")}>Undo</button>
-                     <button type="button" className="secondary-btn" disabled={!editorHistory.redo.length}
-                       onClick={() => playEditorHistory("redo")}>Redo</button>
+                    <button type="button" className="secondary-btn" disabled={!editorHistory.undo.length}
+                      onClick={() => playEditorHistory("undo")}>Undo</button>
+                    <button type="button" className="secondary-btn" disabled={!editorHistory.redo.length}
+                      onClick={() => playEditorHistory("redo")}>Redo</button>
                   </div>
                   {areaMessage && <p className="caption-text" role="status">{areaMessage}</p>}
                 </section>
@@ -723,7 +732,7 @@ export function App() {
                   )}
                 </section>
 
-                 <ParcelResults candidates={candidates} activeId={activeCandidate.id} areaFactor={areaFactor} areas={savedAreasById} locks={areaLocks} referenceId={calibration?.parcelId ?? null} />
+                <ParcelResults candidates={candidates} activeId={activeCandidate.id} areaFactor={areaFactor} areas={savedAreasById} locks={areaLocks} referenceId={calibration?.parcelId ?? null} />
 
                 <div>
                   <button
@@ -795,7 +804,7 @@ export function App() {
                     </table>
                   </div>
                   <p className="caption-text">
-                     CRS: <strong>{projectedCrs}</strong>. Luas hasil hitung dan luas resmi tersimpan diekspor terpisah.
+                    CRS: <strong>{projectedCrs}</strong>. Luas hasil hitung dan luas resmi tersimpan diekspor terpisah.
                   </p>
                 </section>
 

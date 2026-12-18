@@ -39,17 +39,7 @@ body {
 }
 
 .brand-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 8px;
-  background: #003C77;
-  color: #FFC217;
-  font-weight: 700;
-  display: grid;
-  place-items: center;
-  font-size: 0.85rem;
   flex-shrink: 0;
-  border: 1.5px solid #FFC217;
 }
 
 .brand-title {
