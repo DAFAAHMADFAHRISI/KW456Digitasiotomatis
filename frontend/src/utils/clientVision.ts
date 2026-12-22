@@ -178,7 +178,10 @@ function createMaskDetector(scan: PhotoScan, originalData: Uint8ClampedArray, so
     const i = (y * w + x) * 4;
     return strokeStrength(original[i], original[i + 1], original[i + 2], highlighted);
   }, w, h);
-  const sampleScale = sourceSignal ? Math.max(scaleX, scaleY) : 1;
+  const grid = sourceSignal ? {
+    scaleX, scaleY, offsetX: (left + 0.5) * scaleX - 0.5, offsetY: (top + 0.5) * scaleY - 0.5,
+    width: scan.originalWidth, height: scan.originalHeight, read: sourceSignal,
+  } : { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0, width: w, height: h, read: signal };
   const size = w * h, short = Math.min(scan.w, scan.h);
   const recovery = mode === 'local' || mode === 'multiscale';
   const { highlight, ink } = prepareParcelMasks(data, w, h, original, mode, short);
@@ -234,10 +237,10 @@ function createMaskDetector(scan: PhotoScan, originalData: Uint8ClampedArray, so
         // Use yellow as the guide only when most of this face is highlighted.
         const guided = hasHighlight && support(ring, yellowNear, w).mean >= 0.68;
         const fitMask = guided ? highlight : ink;
-        let fitted = restoreCorners(ring, fitMask, w, h, epsilon, band, near, signal, guided, sampleScale);
+        let fitted = restoreCorners(ring, fitMask, w, h, epsilon, band, near, signal, guided, grid);
         if (fitted.some((p, i) => Math.hypot(p[0] - fitted[(i + 1) % fitted.length][0], p[1] - fitted[(i + 1) % fitted.length][1]) < 24)) {
           for (const seed of coarseAutoContours(raw, epsilon, fitted.length)) {
-            const refined = restoreCorners(seed, fitMask, w, h, epsilon, band, near, signal, guided, sampleScale, true);
+            const refined = restoreCorners(seed, fitMask, w, h, epsilon, band, near, signal, guided, grid, true);
             const evidence = support(refined, barrier, w, 1);
             const outside = fitted.some((p) => closestEdge(refined, p)!.distance > band * 1.5);
             if (refined !== seed && !outside && (!recovery || evidence.parcelShape || evidence.complexShape) &&
@@ -250,7 +253,7 @@ function createMaskDetector(scan: PhotoScan, originalData: Uint8ClampedArray, so
         const initialSupport = support(fitted, barrier, w, 2);
         const cleaned = repairedPass && initialSupport.parcelShape && initialSupport.gap >= 4
           ? removeRepairDoglegs(fitted, band, gapLimit) : fitted;
-        const points = cleaned !== fitted ? restoreCorners(cleaned, fitMask, w, h, epsilon, band, near, signal, guided, sampleScale) : fitted;
+        const points = cleaned !== fitted ? restoreCorners(cleaned, fitMask, w, h, epsilon, band, near, signal, guided, grid) : fitted;
         const pixelArea = computePixelArea(points);
         if (pixelArea < 45) { record('tooSmall'); continue; }
         // Check the centreline against real ink in a narrow normal band. Wide

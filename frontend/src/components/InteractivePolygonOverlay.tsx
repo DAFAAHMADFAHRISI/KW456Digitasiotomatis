@@ -3,14 +3,15 @@ import { booleanPointInPolygon } from "@turf/turf";
 import { useDigitizingViewport } from "../hooks/useDigitizingViewport";
 import type { DetectedObjectItem } from "../types/geospatial";
 import {
-  canAppendVertex, closestEdge, computeCalibratedArea, computePixelArea, DIGITIZING as UI,
+  canAppendVertex, closestEdge, computePixelArea, DIGITIZING as UI,
   isPolygonValid, nearestVertex, polygonLabelPoint, samePoint, type ImagePoint,
 } from "../utils/digitizingGeometry";
 import { createSnapGeometryCheck, createSnapIndex, snapEdge, snapPoint, type SnapIndicator } from "../utils/polygonSnapping";
 import {
-  computeAreaDiff, computeEdgeLengthsM, formatAreaM2, formatMeter,
+  computeAreaDiff, formatAreaM2, formatMeter,
   formatPercentId, formatScaleMPerPx, formatSignedDiffM2,
 } from "../utils/geospatialCalc";
+import type { MeasuredParcel } from "../utils/measurements";
 
 
 type EditMode = "move" | "add" | "delete" | "pick" | "delete-parcel" | "draw";
@@ -35,7 +36,7 @@ interface InteractivePolygonOverlayProps {
 
   points: ImagePoint[];
   initialPoints: ImagePoint[];
-  onChangePoints: (nextPoints: ImagePoint[]) => string | null;
+  onChangePoints: (nextPoints: ImagePoint[], replaceRing: boolean) => string | null;
   onAddPolygon: (pts: ImagePoint[]) => AddResult;
   areaLocked: boolean;
   onDeletePolygon: (id: number) => boolean;
@@ -44,7 +45,8 @@ interface InteractivePolygonOverlayProps {
   onHistory: (direction: "undo" | "redo") => void;
   officialAreaM2: number | null;
   metersPerPixel: number | null;
-  areaFactor: number | null;
+  measurement?: MeasuredParcel;
+  onSaveProject: () => Promise<void>;
   onNextStep: () => void;
   onExport: () => void;
 }
@@ -113,7 +115,7 @@ const OtherParcels = memo(function OtherParcels({ candidates, activeId, unit, in
 export function InteractivePolygonOverlay({
   imageUrl, onPick, imageWidth, imageHeight, candidates, activeId, onSelectActiveId,
   points, initialPoints, onChangePoints, onAddPolygon, areaLocked, onDeletePolygon, canUndo, canRedo, onHistory,
-  officialAreaM2, metersPerPixel, areaFactor, onNextStep, onExport,
+  officialAreaM2, metersPerPixel, measurement, onSaveProject, onNextStep, onExport,
 }: InteractivePolygonOverlayProps) {
   const camera = useDigitizingViewport(imageWidth, imageHeight);
   const { viewportRef, zoomAt } = camera;
@@ -131,6 +133,7 @@ export function InteractivePolygonOverlay({
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [interaction, setInteraction] = useState<"pan" | "vertex" | "edge" | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showCandidates, setShowCandidates] = useState(true);
   const [showFinalPolygon, setShowFinalPolygon] = useState(true);
@@ -146,11 +149,10 @@ export function InteractivePolygonOverlay({
   const activeLabelPoint = useMemo(() => editMode !== "draw" && showFinalPolygon ? polygonLabelPoint(displayPoints) : null,
     [editMode, showFinalPolygon, displayPoints]);
   const displayPixelArea = useMemo(() => computePixelArea(displayPoints), [displayPoints]);
-  const estimatedArea = areaFactor === null ? null : computeCalibratedArea(displayPoints, areaFactor);
+  const estimatedArea = measurement?.area ?? null;
   const diffInfo = editMode !== "draw" && officialAreaM2 !== null && estimatedArea !== null
     ? computeAreaDiff(estimatedArea, officialAreaM2) : null;
-  const sideLengthsM = useMemo(() => editMode !== "draw" && metersPerPixel !== null
-    ? computeEdgeLengthsM(displayPoints, metersPerPixel) : [], [editMode, metersPerPixel, displayPoints]);
+  const sideLengthsM = measurement?.lengths ?? [];
   const unit = camera.scale ? 1 / camera.scale : 1;
   const midpoints = useMemo(() => {
     if (editMode !== "move" || !showFinalPolygon) return [];
@@ -252,14 +254,14 @@ export function InteractivePolygonOverlay({
     };
   }, [editMode, viewportRef]);
 
-  function commit(next: ImagePoint[]) {
+  function commit(next: ImagePoint[], replaceRing = false) {
     if (activeId === null) return false;
     if (next.length === points.length && next.every((p, i) => samePoint(p, points[i]))) return true;
     if (!isPolygonValid(next)) {
       setError("Perubahan dibatalkan: poligon berpotongan, bertumpuk, atau luasnya terlalu kecil.");
       return false;
     }
-    const rejection = onChangePoints(next);
+    const rejection = onChangePoints(next, replaceRing);
     if (rejection) { setError(rejection); setSavedMsg(null); return false; }
     setSavedMsg(null);
     setError(null);
@@ -378,7 +380,7 @@ export function InteractivePolygonOverlay({
   function finishDrawing() {
     if (!valid) return;
     if (redraw) {
-      if (!commit(draft)) return;
+      if (!commit(draft, true)) return;
     } else {
       try {
         if (onAddPolygon(draft) === "duplicate") { setError("Bidang ini sudah ada. Ubah gambar atau tekan Escape."); return; }
@@ -480,9 +482,9 @@ export function InteractivePolygonOverlay({
     if (g.kind === "vertex" || g.kind === "edge") {
       const move = g.moved ? moveGeometry(g, input) : null;
       if (move) {
-        if (snapEnabled && !input.noSnap && !move.snapped && isPolygonValid(move.next) && !g.keepsTopology(move.next)) {
-          setError("Perubahan dibatalkan karena membuka batas bersama atau menambah tumpang tindih. Tahan Alt untuk mengedit tanpa snapping.");
-        } else commit(move.next);
+        // Validate the complete network on commit, including any neighbors
+        // that moved with this corner, instead of testing against stale rings.
+        commit(move.next);
       } else if (g.kind === "edge" && g.insertOnClick && !g.moved && !space.current) {
         const [a, b] = [points[g.index], points[(g.index + 1) % points.length]];
         const mid: ImagePoint = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
@@ -570,8 +572,13 @@ export function InteractivePolygonOverlay({
               disabled={editMode === "draw" && !valid} onClick={() => editMode === "draw" ? finishDrawing() : setMode("draw")}>
               {editMode === "draw" ? "Selesai Gambar" : "Klik Titik Manual"}
             </button>
-            <button type="button" className="primary-btn" disabled={!valid || editMode === "draw" || activeId === null}
-              onClick={() => setSavedMsg("Garis tersimpan")}>Simpan Garis</button>
+            <button type="button" className="primary-btn" disabled={!valid || editMode === "draw" || activeId === null || saving || picking}
+              title="Unduh proyek berisi foto, garis, atribut, dan referensi ukuran" onClick={async () => {
+                setSaving(true); setError(null); setSavedMsg(null);
+                try { await onSaveProject(); setSavedMsg("Unduhan proyek dimulai"); }
+                catch (err) { setError(`Gagal menyimpan proyek. ${(err as Error).message}`); }
+                finally { setSaving(false); }
+              }}>{saving ? "Menyimpan…" : "Simpan Garis & Proyek"}</button>
           </div>
         </div>
         <div className="overlay-guide">
@@ -680,12 +687,13 @@ export function InteractivePolygonOverlay({
               <div className="metric-box"><div className="metric-label">Luas (px²)</div><div className="metric-value">{Math.round(displayPixelArea).toLocaleString("en-US")}</div></div>
             </div>
 
-            {editMode !== "draw" && (metersPerPixel === null ? (
+            {editMode !== "draw" && (preview ? <p className="caption-text">Ukuran diperbarui setelah dilepas.</p> : !measurement ? null : metersPerPixel === null ? (
               <div className="uncalibrated-note">
                 Skala belum dikalibrasi. Tentukan bidang acuan di Kalibrasi &amp; CRS.
               </div>
             ) : (
               <div className="calibration-summary-box">
+                <p className="caption-text">{measurement.method} · Sisi tanpa ukuran resmi adalah estimasi.</p>
                 <div className="cal-summary-row">
                   <span>Luas hasil hitung:</span>
                   <strong>{estimatedArea === null ? "—" : `${formatAreaM2(estimatedArea)} m²`}</strong>
@@ -713,7 +721,7 @@ export function InteractivePolygonOverlay({
                     <div className="cal-sides-chips">
                       {sideLengthsM.map((lenM, idx) => (
                         <span key={idx} className="cal-side-chip">
-                          S{idx + 1}: {formatMeter(lenM)} m
+                          S{idx + 1}: {formatMeter(lenM)} m{measurement.verifiedSides[idx] ? " ✓" : ""}
                         </span>
                       ))}
                     </div>
@@ -726,7 +734,7 @@ export function InteractivePolygonOverlay({
             <div className="action-grid-2x2">
               <button type="button" className="secondary-btn" onClick={() => playHistory("undo")} disabled={picking || (editMode === "draw" ? !draft.length : !canUndo)}>Undo</button>
               <button type="button" className="secondary-btn" onClick={() => playHistory("redo")} disabled={picking || (editMode === "draw" ? !draftRedo.length : !canRedo)}>Redo</button>
-              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => commit(initialPoints)}>Reset polygon</button>
+              <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => commit(initialPoints, true)}>Reset polygon</button>
               <button type="button" className="secondary-btn" disabled={activeId === null || picking || editMode === "draw"} onClick={() => {
                 const next = points.filter((point, i) => !i || Math.hypot(point[0] - points[i - 1][0], point[1] - points[i - 1][1]) >= 3);
                 if (next.length > 3 && Math.hypot(next[0][0] - next[next.length - 1][0], next[0][1] - next[next.length - 1][1]) < 3) next.pop();

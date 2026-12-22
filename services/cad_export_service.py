@@ -15,7 +15,8 @@ import ezdxf
 from ezdxf import bbox
 import geopandas as gpd
 from pyproj import CRS, Transformer
-from shapely.geometry import Polygon, mapping
+from shapely.geometry import LineString, Point, Polygon, mapping
+from shapely.strtree import STRtree
 
 
 # Approximate coordinates of Sampang, Jawa Timur (lon, lat)
@@ -32,12 +33,32 @@ class CadExportResult:
 
 
 @dataclass
+class ControlPoint:
+    node: int
+    pixel: Tuple[float, float]
+    xy: Tuple[float, float]
+
+
+@dataclass
+class MeasurementForExport:
+    points: List[Tuple[float, float]]
+    nodes: List[int]
+    starts: List[int]
+    lengths: List[float]
+    area: float
+    method: str
+    sources: List[str]
+    constrained: bool
+
+
+@dataclass
 class ParcelForExport:
     parcel_id: int
     k_id: str
     pixel_points: List[Tuple[float, float]]
     attributes: Dict[str, str]
     official_area_m2: Optional[float] = None
+    measurement: Optional[MeasurementForExport] = None
 
 
 def _find_oda_converter() -> Optional[Path]:
@@ -51,13 +72,6 @@ def _find_oda_converter() -> Optional[Path]:
         return candidates[0]
     which = shutil.which("ODAFileConverter")
     return Path(which) if which else None
-
-
-def get_provisional_origin(target_projected_crs: str = "EPSG:23836") -> Tuple[float, float]:
-    """Return approximate Sampang easting/northing in the target projected CRS."""
-    transformer = Transformer.from_crs("EPSG:4326", target_projected_crs, always_xy=True)
-    x, y = transformer.transform(SAMPANG_LON, SAMPANG_LAT)
-    return float(x), float(y)
 
 
 def _metric_crs(value: str) -> CRS:
@@ -77,9 +91,7 @@ def calibrated_area(points: List[Tuple[float, float]], factor: float) -> float:
 
 
 def _check_projected_area(poly: Polygon, area: float, label: str) -> None:
-    if not poly.is_valid or not poly.area or not math.isfinite(area) or area <= 0 or not math.isclose(
-        poly.area, area, rel_tol=1e-9, abs_tol=1e-6
-    ):
+    if not poly.is_valid or not poly.area or not math.isfinite(area) or area <= 0 or abs(poly.area - area) > 1e-5:
         raise ValueError(f"Geometri {label} tidak valid atau kehilangan presisi saat ekspor.")
 
 
@@ -96,7 +108,7 @@ def pixels_to_projected_polygon(
         raise ValueError("Minimal 3 titik poligon.")
 
     if anchor_x is None or anchor_y is None:
-        origin_x, origin_y = get_provisional_origin(target_projected_crs)
+        origin_x, origin_y = 0.0, 0.0
     else:
         origin_x, origin_y = float(anchor_x), float(anchor_y)
 
@@ -128,6 +140,79 @@ def _save_parcel_dxf(doc, path: Path) -> None:
         dxfattribs={"aspect_ratio": 1.0},
     )
     doc.saveas(path)
+    check = ezdxf.readfile(path)
+    original = list(model.query("LWPOLYLINE"))
+    exported = list(check.modelspace().query("LWPOLYLINE"))
+    if check.units != 6 or len(original) != len(exported):
+        raise ValueError("DXF kehilangan satuan meter atau batas bidang.")
+    for before, after in zip(original, exported):
+        a, b = list(before.get_points("xy")), list(after.get_points("xy"))
+        if (not after.closed or after.has_arc or before.dxf.layer != after.dxf.layer or len(a) != len(b)
+                or any(math.dist(p, q) > 1e-8 for p, q in zip(a, b))
+                or any(abs(math.dist(a[i-1], a[i]) - math.dist(b[i-1], b[i])) > 1e-8 for i in range(len(a)))
+                or abs(calibrated_area(a, 1.0) - calibrated_area(b, 1.0)) > 1e-5):
+            raise ValueError(f"Validasi baca ulang DXF gagal: {before.dxf.layer}.")
+
+
+def _measurement_polygon(parcel: ParcelForExport, m: MeasurementForExport, ox: float, oy: float,
+                         nodes: Dict[int, Tuple[float, float]]) -> Tuple[Polygon, float]:
+    """The client solves the complete network, even for a single-face export."""
+    points = [(x + ox, y + oy) for x, y in m.points]
+    n = len(points)
+    if (n < 3 or len(set(points)) != n or n != len(m.nodes) or len(m.starts) != len(parcel.pixel_points)
+            or len(m.lengths) != len(m.starts) or m.starts[0] != 0 or m.starts[-1] >= n
+            or any(a >= b for a, b in zip(m.starts, m.starts[1:]))):
+        raise ValueError(f"Indeks geometri ukur {parcel.k_id} tidak valid.")
+    for key, point in zip(m.nodes, points):
+        if key < 0 or nodes.setdefault(key, point) != point:
+            raise ValueError(f"Batas bersama {parcel.k_id} terlepas.")
+    poly = Polygon(points)
+    area = calibrated_area(m.points, 1.0)
+    _check_projected_area(poly, area, parcel.k_id)
+    if (Polygon(parcel.pixel_points).exterior.is_ccw == poly.exterior.is_ccw or abs(area - m.area) > 1e-7
+            or (m.constrained and (parcel.official_area_m2 is None or abs(area - parcel.official_area_m2) > 1e-7))):
+        raise ValueError(f"Luas atau arah poligon {parcel.k_id} tidak sesuai geometri ukur.")
+    for start, end, length in zip(m.starts, m.starts[1:] + [n], m.lengths):
+        actual = math.fsum(math.dist(points[i], points[(i+1) % n]) for i in range(start, end))
+        if abs(actual - length) > 1e-7 or abs(actual - math.dist(points[start], points[end % n])) > 1e-7:
+            raise ValueError(f"Panjang sisi {parcel.k_id} tidak konsisten.")
+        if end > start + 1:
+            host = LineString([points[start], points[end % n]])
+            last = 0.0
+            for p in points[start + 1:end]:
+                pos = host.project(Point(p))
+                if not last < pos < host.length or host.distance(Point(p)) > 1e-7:
+                    raise ValueError(f"Urutan atau kelurusan batas {parcel.k_id} berubah.")
+                last = pos
+    return poly, area
+
+
+def _check_correspondence(parcels, nodes, controls):
+    """A subset can omit neighbors, but not contacts visible in its own pixels."""
+    corners = {}
+    for parcel in parcels:
+        m = parcel.measurement
+        for i, pixel in zip(m.starts, parcel.pixel_points):
+            if math.dist(corners.setdefault(m.nodes[i], pixel), pixel) > 1e-7:
+                raise ValueError("Simpul foto berbeda digabung saat ekspor.")
+    keys = list(corners)
+    pixels = [Point(corners[k]) for k in keys]
+    index = STRtree(pixels)
+    for parcel in parcels:
+        m = parcel.measurement
+        for i, a in enumerate(parcel.pixel_points):
+            b = parcel.pixel_points[(i + 1) % len(m.starts)]
+            edge = LineString([a, b])
+            hits = index.query(edge, predicate="dwithin", distance=1e-7)
+            expected = [keys[j] for j in sorted(hits, key=lambda j: edge.project(pixels[j]))]
+            end = m.starts[i + 1] if i + 1 < len(m.starts) else len(m.nodes)
+            actual = [k for k in m.nodes[m.starts[i]:end] if k in corners] + [m.nodes[end % len(m.nodes)]]
+            if actual != expected:
+                raise ValueError(f"Simpul batas foto {parcel.k_id} terpisah pada geometri ukur.")
+    for c in controls:
+        if ((c.node in nodes and math.dist(nodes[c.node], c.xy) > 1e-7)
+                or (c.node in corners and math.dist(corners[c.node], c.pixel) > 1e-7)):
+            raise ValueError("Koordinat kontrol tidak konsisten.")
 
 
 def export_parcel_batch(
@@ -142,47 +227,83 @@ def export_parcel_batch(
     anchor_y: Optional[float],
     extra_output_dir: Path,
     area_scale_factor: Optional[float] = None,
+    georeferenced: bool = False,
+    control_points: Optional[List[ControlPoint]] = None,
 ) -> CadExportResult:
     """Export one dataset, using a common pixel origin for all its polygons."""
-    crs = _metric_crs(target_projected_crs)
+    crs = _metric_crs(target_projected_crs) if georeferenced else None
     square = meters_per_pixel * meters_per_pixel
     factor = square if area_scale_factor is None else area_scale_factor
     if meters_per_pixel <= 0 or not math.isfinite(factor) or factor <= 0 or not math.isclose(square, factor, rel_tol=1e-12):
         raise ValueError("Faktor skala luas tidak sesuai dengan skala panjang.")
     if (anchor_x is None) != (anchor_y is None):
         raise ValueError("Isi kedua koordinat titik acuan.")
-    source = "provisional_origin" if anchor_x is None else "single_anchor"
+    controls = (control_points or []) if georeferenced else []
+    if georeferenced:
+        if not controls or controls[0].xy != (anchor_x, anchor_y) or not all(p.measurement for p in parcels):
+            raise ValueError("CRS absolut memerlukan georeferensi.")
+        first = controls[0]
+        if not any(c.node != first.node and math.dist(c.pixel, first.pixel) > 1e-7 and c.xy != first.xy for c in controls):
+            raise ValueError("CRS absolut memerlukan dua titik kontrol berbeda.")
+    source = "verified_controls" if georeferenced else "local" if anchor_x is None else "local_placed"
     if anchor_x is None or anchor_y is None:
-        anchor_x, anchor_y = get_provisional_origin(target_projected_crs)
+        anchor_x, anchor_y = 0.0, 0.0
+    if any(p.measurement for p in parcels) and not all(p.measurement for p in parcels):
+        raise ValueError("Geometri ukur tidak lengkap.")
 
     def records():
         ids, labels = set(), set()
+        nodes: Dict[int, Tuple[float, float]] = {}
+        polygons = []
         for parcel in parcels:
             if parcel.parcel_id in ids or parcel.k_id in labels:
                 raise ValueError(f"Identitas bidang {parcel.k_id} duplikat.")
             ids.add(parcel.parcel_id)
             labels.add(parcel.k_id)
-            if len(set(parcel.pixel_points)) != len(parcel.pixel_points):
-                raise ValueError(f"Geometri {parcel.k_id} memiliki vertex duplikat.")
-            poly = pixels_to_projected_polygon(
-                parcel.pixel_points, meters_per_pixel, target_projected_crs,
-                anchor_x, anchor_y, reference_pixel,
-            )
-            area_m2 = calibrated_area(parcel.pixel_points, factor)
-            _check_projected_area(poly, area_m2, parcel.k_id)
+            if len(set(parcel.pixel_points)) != len(parcel.pixel_points) or not Polygon(parcel.pixel_points).is_valid:
+                raise ValueError(f"Geometri foto {parcel.k_id} tidak valid.")
+            m = parcel.measurement
+            if m:
+                poly, area_m2 = _measurement_polygon(parcel, m, anchor_x, anchor_y, nodes)
+            else:
+                poly = pixels_to_projected_polygon(
+                    parcel.pixel_points, meters_per_pixel, target_projected_crs,
+                    anchor_x, anchor_y, reference_pixel,
+                )
+                area_m2 = calibrated_area(parcel.pixel_points, factor)
+                _check_projected_area(poly, area_m2, parcel.k_id)
+            polygons.append(poly)
             attrs = {k: v.strip() for k, v in parcel.attributes.items() if v.strip()}
+            sources = "; ".join(m.sources) if m else "skala piksel"
             if export_format == "shapefile":
-                for key, value in attrs.items():
+                for key, value in {**attrs, "referensi": sources}.items():
                     if len(value.encode("utf-8")) > 254:
                         raise ValueError(f"{parcel.k_id}: atribut {key} melebihi batas Shapefile (254 byte). Gunakan GeoJSON atau GeoPackage.")
             if parcel.official_area_m2 is not None and (not math.isfinite(parcel.official_area_m2) or parcel.official_area_m2 <= 0):
                 raise ValueError(f"Luas resmi {parcel.k_id} tidak valid.")
             yield poly, {
                 **attrs, "id": parcel.k_id, "parcel_id": parcel.parcel_id,
-                "crs": target_projected_crs, "geo_status": source,
+                "crs": target_projected_crs if georeferenced else "LOCAL_M", "geo_status": source,
+                "metode": m.method if m else "kalibrasi global",
+                "referensi": sources,
                 "luas_m2": area_m2,
                 **({"luas_resmi_m2": parcel.official_area_m2} if parcel.official_area_m2 is not None else {}),
             }
+        if nodes:
+            _check_correspondence(parcels, nodes, controls)
+        tree = STRtree(polygons)
+        for i, poly in enumerate(polygons):
+            for j in tree.query(poly):
+                if j >= i or not poly.intersects(polygons[j]):
+                    continue
+                if not poly.touches(polygons[j]):
+                    raise ValueError(f"{parcels[i].k_id} dan {parcels[j].k_id} tumpang tindih.")
+                if nodes:
+                    left, right = parcels[i].measurement, parcels[j].measurement
+                    shared = set(left.nodes).intersection(right.nodes)
+                    for m, other in ((left, polygons[j]), (right, poly)):
+                        if any(k not in shared and other.covers(Point(nodes[k])) for k in m.nodes):
+                            raise ValueError(f"Kontak baru antara {parcels[i].k_id} dan {parcels[j].k_id}.")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     extra_output_dir.mkdir(parents=True, exist_ok=True)
@@ -193,7 +314,7 @@ def export_parcel_batch(
         if export_format == "geojson":
             metadata = {
                 "type": "FeatureCollection", "name": filename_stem,
-                "crs": {"type": "name", "properties": {"name": target_projected_crs}},
+                "units": "m", "crs": {"type": "name", "properties": {"name": target_projected_crs}} if georeferenced else None,
             }
             with tmp.open("w", encoding="utf-8") as out:
                 out.write(json.dumps(metadata)[:-1] + ',"features":[')
@@ -278,7 +399,7 @@ def export_parcel_data(
     )
     area = calibrated_area(pixel_points, meters_per_pixel * meters_per_pixel)
     _check_projected_area(poly, area, "K1")
-    source = "provisional_origin" if anchor_x is None else "single_anchor"
+    source = "local" if anchor_x is None else "local_placed"
 
     clean_attrs: Dict[str, object] = {}
     if attributes:
@@ -296,17 +417,14 @@ def export_parcel_data(
         out_path = output_dir / f"{filename_stem}.geojson"
         props = {
             "id": "K1",
-            "crs": target_projected_crs,
+            "crs": "LOCAL_M",
             "luas_m2": area, "geo_status": source,
             **clean_attrs,
         }
         fc = {
             "type": "FeatureCollection",
             "name": filename_stem,
-            "crs": {
-                "type": "name",
-                "properties": {"name": target_projected_crs},
-            },
+            "crs": None, "units": "m",
             "features": [
                 {
                     "type": "Feature",
@@ -324,7 +442,7 @@ def export_parcel_data(
     if fmt in ("shapefile", "shp", "zip"):
         zip_path = output_dir / f"{filename_stem}_shp.zip"
         row = {"id": "K1", "luas_m2": area, "geo_status": source, **clean_attrs}
-        gdf = gpd.GeoDataFrame([row], geometry=[poly], crs=target_projected_crs)
+        gdf = gpd.GeoDataFrame([row], geometry=[poly], crs=None)
         with tempfile.TemporaryDirectory() as tmpdir:
             shp_path = Path(tmpdir) / f"{filename_stem}.shp"
             gdf.to_file(str(shp_path), driver="ESRI Shapefile", encoding="utf-8")
@@ -340,7 +458,7 @@ def export_parcel_data(
     if fmt in ("geopackage", "gpkg"):
         gpkg_path = output_dir / f"{filename_stem}.gpkg"
         row = {"id": "K1", "luas_m2": area, "geo_status": source, **clean_attrs}
-        gdf = gpd.GeoDataFrame([row], geometry=[poly], crs=target_projected_crs)
+        gdf = gpd.GeoDataFrame([row], geometry=[poly], crs=None)
         gdf.to_file(str(gpkg_path), driver="GPKG", layer="bidang_tanah")
         _mirror_to_extra(gpkg_path)
         return CadExportResult(
@@ -353,12 +471,12 @@ def export_parcel_data(
         doc.layers.add("PARCEL_BOUNDARY", color=5)  # Blue
         doc.layers.add("PARCEL_INFO", color=7)
 
-        ext_pts = list(poly.exterior.coords)
+        ext_pts = list(poly.exterior.coords)[:-1]
         msp.add_lwpolyline(
             ext_pts, close=True, dxfattribs={"layer": "PARCEL_BOUNDARY", "color": 5}
         )
 
-        properties = {**clean_attrs, "id": "K1", "crs": target_projected_crs, "geo_status": source, "luas_m2": area}
+        properties = {**clean_attrs, "id": "K1", "crs": "LOCAL_M", "geo_status": source, "luas_m2": area}
         lines = [f"{key}: {_escape_mtext(str(value))}" for key, value in properties.items()]
         msp.add_mtext("\\P".join(lines), dxfattribs={
             "layer": "PARCEL_INFO", "char_height": max(0.6, (poly.area ** 0.5) * 0.04),

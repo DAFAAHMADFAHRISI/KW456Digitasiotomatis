@@ -15,17 +15,16 @@ from pydantic import BaseModel, Field, FiniteFloat
 from pyproj.exceptions import CRSError
 
 from services.cad_export_service import (
+    ControlPoint,
+    MeasurementForExport,
     ParcelForExport,
     compute_metric_stats,
     export_parcel_batch,
     export_parcel_data,
-    export_polygon_to_cad,
-    geojson_from_pixels,
 )
 from services.pdf_vision_service import (
     decode_direct_image,
     detect_land_parcels,
-    pixel_polygon_to_wgs84_geojson,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -84,12 +83,30 @@ class BatchAttributes(BaseModel):
     keterangan: str = ""
 
 
+class MeasurementPayload(BaseModel):
+    points: List[Tuple[FiniteFloat, FiniteFloat]] = Field(min_length=3)
+    nodes: List[int] = Field(min_length=3)
+    starts: List[int] = Field(min_length=3)
+    lengths: List[FiniteFloat] = Field(min_length=3)
+    area: FiniteFloat = Field(gt=0)
+    method: str
+    sources: List[str]
+    constrained: bool
+
+
 class BatchParcelPayload(BaseModel):
     parcel_id: int = Field(ge=0)
     k_id: str = Field(pattern=r"^K[0-9]+$", max_length=20)
     pixel_points: List[Tuple[FiniteFloat, FiniteFloat]] = Field(min_length=3)
     attributes: BatchAttributes = Field(default_factory=BatchAttributes)
     official_area_m2: Optional[FiniteFloat] = Field(default=None, gt=0)
+    measurement: Optional[MeasurementPayload] = None
+
+
+class ControlPayload(BaseModel):
+    node: int = Field(ge=0)
+    pixel: Tuple[FiniteFloat, FiniteFloat]
+    xy: Tuple[FiniteFloat, FiniteFloat]
 
 
 class BatchExportPayload(BaseModel):
@@ -97,6 +114,8 @@ class BatchExportPayload(BaseModel):
     reference_pixel: Tuple[FiniteFloat, FiniteFloat]
     meters_per_pixel: FiniteFloat = Field(gt=0)
     area_scale_factor: Optional[FiniteFloat] = Field(default=None, gt=0)
+    georeferenced: bool = False
+    control_points: List[ControlPayload] = Field(default_factory=list)
     projected_crs: str = Field(pattern=r"^EPSG:[0-9]+$")
     custom_filename: str = ""
     export_format: Literal["geojson", "shapefile", "geopackage", "dxf"]
@@ -151,12 +170,8 @@ async def upload_and_detect(
         area_sqm, perimeter_m = compute_metric_stats(
             cand.pixel_points, meters_per_pixel=meters_per_pixel
         )
-        geojson_geom = pixel_polygon_to_wgs84_geojson(
-            cand.pixel_points,
-            extracted.width,
-            extracted.height,
-            meters_per_pixel=meters_per_pixel,
-        )
+        local = [(x * meters_per_pixel, -y * meters_per_pixel) for x, y in cand.pixel_points]
+        geojson_geom = {"type": "Polygon", "coordinates": [local + local[:1]]}
         detected_payloads.append(
             {
                 "id": cand.index,
@@ -168,6 +183,7 @@ async def upload_and_detect(
                 "area_sqm": area_sqm,
                 "perimeter_m": perimeter_m,
                 "geojson": geojson_geom,
+                "geo_status": "local",
                 "validation_status": "ready",
             }
         )
@@ -248,7 +264,8 @@ def export_batch(payload: BatchExportPayload, response: Response) -> dict:
     try:
         result = export_parcel_batch(
             parcels=[
-                ParcelForExport(p.parcel_id, p.k_id, p.pixel_points, p.attributes.model_dump(), p.official_area_m2)
+                ParcelForExport(p.parcel_id, p.k_id, p.pixel_points, p.attributes.model_dump(), p.official_area_m2,
+                                MeasurementForExport(**p.measurement.model_dump()) if p.measurement else None)
                 for p in payload.parcels
             ],
             export_format=payload.export_format,
@@ -256,6 +273,8 @@ def export_batch(payload: BatchExportPayload, response: Response) -> dict:
             filename_stem=stem,
             meters_per_pixel=payload.meters_per_pixel,
             area_scale_factor=payload.area_scale_factor,
+            georeferenced=payload.georeferenced,
+            control_points=[ControlPoint(**c.model_dump()) for c in payload.control_points],
             target_projected_crs=payload.projected_crs,
             reference_pixel=payload.reference_pixel,
             anchor_x=payload.anchor_x,
@@ -269,7 +288,7 @@ def export_batch(payload: BatchExportPayload, response: Response) -> dict:
     except Exception as exc:
         logging.getLogger(__name__).exception("Gagal membuat ekspor batch %s", payload.export_format)
         raise HTTPException(status_code=500, detail=f"Gagal membuat file {payload.export_format}. Periksa format atau ruang penyimpanan server.") from exc
-    response.headers["X-Digitasi-Export"] = "export_parcel_batch:uniform-area-v1"
+    response.headers["X-Digitasi-Export"] = "export_parcel_batch:measurement-v2"
     return {
         "requested_format": payload.export_format,
         "actual_format": result.actual_format,

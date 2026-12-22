@@ -4,6 +4,7 @@ import type { ImagePoint } from '../utils/digitizingGeometry';
 
 export function usePhotoConversion() {
   const session = useRef<{ worker: ReturnType<typeof createPhotoConversion>; url?: string } | null>(null);
+  const pending = useRef<ReturnType<typeof createPhotoConversion> | null>(null);
   const [photo, setPhoto] = useState<{ file: File; width: number; height: number; url: string } | null>(null);
 
   function closeSession() {
@@ -13,9 +14,32 @@ export function usePhotoConversion() {
     if (current?.url) URL.revokeObjectURL(current.url);
   }
 
-  useEffect(() => closeSession, []);
+  useEffect(() => () => { pending.current?.close(); pending.current = null; closeSession(); }, []);
+
+  // Stage an archive in a fresh worker. Keep the current project usable if
+  // the embedded image cannot be decoded, and never re-detect saved rings.
+  async function restore(file: File, image: { width: number; height: number }) {
+    pending.current?.close();
+    const worker = createPhotoConversion();
+    pending.current = worker;
+    try {
+      const { width, height, source, enhanced } = await worker.load(file);
+      if (pending.current !== worker) return false;
+      if (width !== image.width || height !== image.height) throw new Error('Dimensi foto berbeda dari proyek.');
+      const url = URL.createObjectURL(enhanced ?? source);
+      closeSession();
+      session.current = { worker, url };
+      setPhoto({ file, width, height, url });
+      return true;
+    } finally {
+      if (pending.current === worker) pending.current = null;
+      if (session.current?.worker !== worker) worker.close();
+    }
+  }
 
   async function convert(file: File, onDetecting: () => void) {
+    pending.current?.close();
+    pending.current = null;
     closeSession();
     setPhoto(null);
     if (!/\.(png|jpe?g|tiff?|bmp|webp)$/i.test(file.name)) {
@@ -47,5 +71,5 @@ export function usePhotoConversion() {
     return result;
   }
 
-  return { photo, convert, detect };
+  return { photo, convert, restore, detect };
 }

@@ -1,9 +1,9 @@
 # Penjelasan Struktur Kode — Kantah Sampang (Digitasi Bidang Tanah)
 
-Aplikasi web **Kantah Sampang — Digitasi Bidang Tanah** untuk mendeteksi garis batas bidang tanah (garis kuning maupun garis tinta hitam tebal) secara otomatis dari file gambar peta (`.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.bmp`, `.webp`), mengedit poligon secara interaktif, mengkalibrasi skala & CRS (bawaan **Sampang, Jawa Timur — `EPSG:23836`**), serta mengekspornya ke format GIS/CAD (`.geojson`, Shapefile `.zip`, `.gpkg`, `.dxf`) **tanpa memerlukan database**.
+Aplikasi web **Kantah Sampang — Digitasi Bidang Tanah** mendeteksi garis kuning dan tinta gelap dari gambar peta, menyediakan editor poligon, lalu menghitung geometri ukur seluruh bidang dalam satu jaringan. Hasil dapat disimpan sebagai proyek atau diekspor ke GIS/CAD tanpa database. Koordinat awal menggunakan **meter lokal**. Zona yang dipilih di formulir baru berlaku sebagai CRS absolut setelah titik kontrol dan orientasi terverifikasi.
 
 Aplikasi ini mendukung dua mode jalan:
-- **Server Lokal (FastAPI + Python):** Convert Foto berjalan di browser. Server menyediakan dekode cadangan TIFF, deteksi untuk klien lama `/api/digitize/upload`, dan ekspor penuh ke GeoJSON, Shapefile (`.zip`), GeoPackage (`.gpkg`), dan DXF (`.dxf`).
+- **Server Lokal (FastAPI + Python):** Konversi, deteksi dan penyesuaian geometri berjalan di browser. Server menyediakan dekode cadangan TIFF, deteksi untuk klien lama `/api/digitize/upload`, dan ekspor penuh melalui `/api/export/batch` ke GeoJSON, Shapefile (`.zip`), GeoPackage (`.gpkg`), dan DXF (`.dxf`).
 - **Hosting Statis (Netlify):** Deteksi dan ekspor GeoJSON, Shapefile, serta DXF berjalan di browser. Pilihan GeoPackage menghasilkan GeoJSON dan menampilkan keterangan karena pembuatan `.gpkg` memerlukan backend Python.
 
 ---
@@ -11,8 +11,8 @@ Aplikasi ini mendukung dua mode jalan:
 ## 1. Struktur Direktori & File
 
 ```text
-KW4Digitasiotomatis/
-├── main.py                              # Server FastAPI utama (/health, /api/digitize/upload, /api/export, /api/exports/*) & penyaji frontend/dist
+KW456Digitasiotomatis/
+├── main.py                              # FastAPI (/health, /api/digitize/*, /api/export/batch, /api/exports/*) & penyaji frontend/dist
 ├── requirements.txt                     # Daftar dependensi Python (fastapi, uvicorn, numpy, scipy, pillow, shapely, pyproj, geopandas, ezdxf)
 ├── netlify.toml                         # Konfigurasi build & redirect SPA untuk deployment statis di Netlify
 ├── Penjelasan.md                        # Dokumentasi struktur folder, kegunaan setiap file, alur kerja, & cara menjalankan
@@ -21,16 +21,19 @@ KW4Digitasiotomatis/
 ├── services/                            # Modul logika backend Python (visi komputer & ekspor GIS/CAD)
 │   ├── __init__.py                      # Penanda paket Python untuk folder services
 │   ├── pdf_vision_service.py            # Deteksi garis batas kuning & hitam tebal berbasis NumPy/SciPy/Pillow/Shapely + line snapping PCA
-│   └── cad_export_service.py            # Proyeksi koordinat ke meter (CRS Sampang/BPN) & ekspor ke GeoJSON, Shapefile (.zip), GeoPackage (.gpkg), dan DXF
+│   └── cad_export_service.py            # Validasi geometri ukur, titik kontrol, topologi, ekspor GIS dan baca ulang DXF
+├── LAPORAN_PRESISI.md                   # Hasil uji skala, rekonstruksi, prediksi raster dan ekspor
+├── tests/verify_measurement_exports.py   # Pembacaan independen file dan pengujian API ekspor
 ├── storage/                             # Folder penyimpanan sementara file upload (uploads/) dan file hasil ekspor server (exports/)
 ├── output/                              # Salinan otomatis hasil ekspor (GeoJSON, Shapefile .zip, GeoPackage, DXF) agar mudah diambil pengguna
 └── frontend/                            # Antarmuka Web berbasis React + TypeScript + Vite
     ├── package.json                     # Daftar dependensi & skrip build/dev frontend (npm run build, npm run dev)
     ├── vite.config.ts                   # Konfigurasi bundler Vite
     ├── dist/                            # Hasil build produksi frontend (disajikan oleh main.py dan dipublikasikan ke Netlify)
+    ├── tests/                           # Uji numerik, raster dan alur Chrome
     └── src/
         ├── main.tsx                     # Titik masuk (entry point) React yang me-render komponen utama App ke DOM
-        ├── App.tsx                      # Alur utama 4 langkah (Digitasi Otomatis + Editor, Kalibrasi & CRS, Export Data, Hasil Export) & manajemen state sesi
+        ├── App.tsx                      # Tiga langkah, riwayat, referensi, proyek dan pemilihan bidang ekspor
         ├── index.css                    # Styling tampilan aplikasi (sidebar amber/slate, toolbar editor, kartu metrik, tabel, dan preview transparan)
         ├── vite-env.d.ts                # Deklarasi tipe bawaan Vite untuk TypeScript
         ├── api/
@@ -38,41 +41,68 @@ KW4Digitasiotomatis/
         ├── types/
         │   └── geospatial.ts            # Definisi tipe TypeScript (WorkflowStep, DetectedObjectItem, ParcelAttributes, ExportResponse, dll.)
         ├── components/
-        │   ├── InteractivePolygonOverlay.tsx  # Kanvas ganda (Gambar Asli + Editor Poligon), zoom, kecerahan/kontras, mode edit vertex, metrik px², & validasi
-        │   ├── ExportPreviewLayout.tsx        # Layout pratinjau file .dxf / .dwg hasil ekspor dengan latar belakang transparan
-        │   └── MapViewer.tsx                  # Komponen viewer peta berbasis Leaflet
+        │   ├── InteractivePolygonOverlay.tsx  # Editor pada koordinat foto; metrik dari geometri ukur
+        │   ├── MeasurementPanel.tsx           # Sisi, sudut, koordinat, kesamaan, impor panjang DXF dan residual
+        │   └── DigitizationPreview.tsx        # Pratinjau geometri ukur dengan skala tampilan bersama
         └── utils/
-            ├── clientVision.ts          # Deteksi poligon dari raster hasil preprocessing di browser
-            └── clientCad.ts             # Generator & parser file DXF langsung di browser untuk mode statis (Netlify)
+            ├── photoConversion.worker.ts # Dekode, peningkatan kualitas dan akses piksel resolusi asli
+            ├── clientVision.ts           # Deteksi otomatis dan pemulihan bidang dari satu klik
+            ├── parcelMasks.ts            # Masker tinta, penelusuran kontur dan perbaikan celah
+            ├── autoParcelGeometry.ts     # Pencocokan pusat garis subpiksel, sudut dan batas bersama
+            ├── strokeProfile.ts          # Estimasi bersama kedua tepi goresan pada raster berderau
+            ├── polygonSnapping.ts        # Penempelan vertex/sisi dan perlindungan kontak
+            ├── measurementTopology.ts    # Simpul bersama, simpang T dan validasi jaringan
+            ├── measurements.ts           # Skala bersama, status, asal data, geometri dan metrik
+            ├── networkAdjustment.ts      # Penyesuaian terkendala dan pelaporan konflik
+            ├── digitizationProject.ts    # Pembuatan dan pembacaan arsip .digitasi.zip
+            ├── clientGeo.ts              # Validasi koordinat, GeoJSON dan Shapefile di browser
+            ├── parcelDxf.ts              # Penulisan dan pemeriksaan ulang DXF di browser
+            └── clientCad.ts              # Pembacaan polyline metrik untuk referensi DXF
 ```
 
 ---
 
-## 2. Alur Kerja Aplikasi (4 Langkah)
+## 2. Alur Kerja Aplikasi (3 Langkah)
 
-1. **Digitasi Otomatis & Polygon Editor**:
-   - Pengguna mengunggah gambar peta bidang tanah (`.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.bmp`, `.webp`).
-   - Saat diunggah, foto otomatis dianalisis dan ditingkatkan jika perlu. Klik **Convert Foto** untuk mendeteksi bidang tertutup. Editor dan deteksi menggunakan raster yang sama; gambar asli tetap tersedia secara internal untuk memverifikasi jejak garis.
-   - Alur Convert Foto berjalan di browser pada FastAPI maupun hosting statis. TIFF yang tidak dapat dibaca di browser bisa didekode oleh server FastAPI lokal; pada hosting statis, konversikan varian tersebut ke PNG terlebih dahulu.
-     - Gunakan **scroll** pada editor untuk zoom ke kursor. Drag area kosong pada mode **Geser vertex**, atau gunakan **Space + drag** / tombol tengah di semua mode.
-     - Geser vertex lewat hitbox 12 px. Cincin hijau berarti vertex menempel persis ke vertex bidang lain dalam toleransi 10 px. Tahan **Alt** untuk melewati snapping. **Hapus Bidang** atau penghapusan vertex pada segitiga menghapus seluruh bidang. Bidang terkunci meminta konfirmasi; **Undo / Redo** memulihkan perubahan beserta datanya.
-    - **Klik Titik Manual** menambah bidang. **Gambar ulang** mengganti geometri bidang aktif. Gunakan **Pilih Bidang** untuk klik beberapa bidang berturut-turut dan akhiri dengan **Selesai Pilih Bidang** atau **Escape**.
-2. **Kalibrasi & CRS**:
-   - **Simpan Luas** pertama menetapkan faktor bersama `luas resmi / luas piksel²`. Luas resmi berikutnya dipakai sebagai pembanding; penguncian melindungi nilai tersimpan per bidang tanpa menggeser batas. Jika bidang acuan dihapus, skala terakhir dipertahankan sampai luas bidang acuan baru disimpan.
-     - Pilih **Zona koordinat (CRS)** (bawaan `EPSG:23836`) dan, jika diketahui, masukkan X/Y untuk **titik acuan piksel** yang ditampilkan. Titik acuan ini berasal dari vertex awal bidang pertama pada gambar. Lokasi tanpa X/Y memakai perkiraan Sampang.
-3. **Export Data**:
-    - Klik **Ekspor hasil digitasi** dari editor. Di bawah pratinjau, centang bidang yang diperlukan, pilih format, lalu klik **Unduh pilihan**. Pratinjau langsung mengikuti centang. Gunakan **Unduh bidang aktif** untuk satu bidang, atau **Unduh semua bidang** jika ada beberapa bidang.
-    - Untuk mengubah bidang aktif dan mengisi atributnya, gunakan pemilih di dalam **Keterangan bidang**. Isi **Nama file** bila perlu. Setiap unduhan menghasilkan satu dataset: satu kumpulan fitur GeoJSON, satu layer Shapefile di dalam ZIP, satu layer GeoPackage, atau satu gambar DXF berisi poligon dan teks keterangan. Panduan format tersedia di bagian paling bawah. FastAPI juga menyimpan salinan di `output/`.
-    - Semua bidang pada satu gambar memakai CRS, skala, dan titik acuan yang sama, sehingga vertex bersama tetap identik. DXF menyimpan tampilan awal Model yang berpusat pada batas bidang pilihan. Untuk DXF lama yang terlihat kosong di AutoCAD, buka tab **Model**, jalankan `_ZOOM` lalu `_Extents`, atau ekspor ulang dari aplikasi. Shapefile menggunakan nama kolom maksimal 10 karakter (contoh `nama_pemil`); gunakan GeoPackage atau GeoJSON bila membutuhkan nama lengkap atau nilai teks di atas 254 byte.
-4. **Hasil Export (`POST /api/exports/preview-upload`)**:
-   - Pengguna dapat memilih file `.dxf` / `.dwg` hasil ekspor untuk melihat pratinjau garis poligonnya secara terpisah pada kanvas transparan.
+### 1. Digitasi Otomatis
+
+- **Pilih Gambar Peta** menerima PNG, JPG/JPEG, TIF/TIFF, BMP dan WEBP. Analisis, peningkatan jika diperlukan, dan deteksi langsung berjalan saat gambar dipilih. Untuk varian TIFF yang tidak dapat dibaca browser, gunakan server lokal atau konversikan ke PNG.
+- Deteksi mencari batas pada raster kerja, memeriksa celah dan menaksir pusat garis dari piksel sumber. Editor menyimpan `pixel_points` dalam sistem koordinat foto asli. Kalibrasi dan rekonstruksi tidak memindahkan garis pada foto.
+- Gunakan roda tetikus untuk zoom ke kursor, **Space + seret** atau tombol tengah untuk menggeser tampilan. Seret titik atau sisi aktif untuk mengedit; simpul yang dipakai bersama bergerak serentak. **Alt** melewati snapping. Gunakan **Pilih Bidang** untuk menambah bidang dengan satu klik dan **Klik Titik Manual** untuk menggambar sendiri.
+- **Gambar ulang**, reset atau perubahan jumlah titik dapat mengubah penomoran sisi. Hapus dahulu referensi yang terkait dengan nomor tersebut. **Hapus bidang** atau menghapus satu titik segitiga menghapus bidang dan referensinya. Undo/Redo memulihkan data yang terkait. Setelah semua bidang dihapus, kalibrasi direset dan penomoran dimulai lagi dari K1.
+- **Simpan Garis & Proyek** mengunduh `.digitasi.zip` berisi foto, garis, atribut, pilihan ekspor, pengaturan dan referensi tersimpan. **Buka Proyek** memeriksa foto dan geometri, lalu menghitung ulang dari piksel dan referensi. Salinan hasil ukur di arsip hanya untuk audit. Simpan perubahan luas/kunci di formulir sebelum mengunduh proyek.
+
+### 2. Kalibrasi & CRS
+
+- **Simpan Luas** pertama menetapkan acuan. Faktor luas = `luas acuan (m²) / luas piksel acuan (px²)` dan skala panjang = akar faktor luas. Semua bidang dihitung ulang dari piksel dengan satu titik asal. Luas acuan selalu menjadi syarat geometri, meskipun kotak kuncinya tidak dicentang.
+- **Untuk menguji prediksi**, biarkan luas bidang lain kosong atau simpan sebagai pembanding tanpa kunci. **Untuk merekonstruksi**, centang **Kunci luas** dan simpan pada bidang yang diketahui. Penyesuaian mengubah koordinat ukur jaringan sehingga luas hasil hitung mengikuti acuan dan kunci. Sisi tanpa panjang terverifikasi tetap estimasi, bahkan bila luasnya sudah cocok.
+- **Jadikan K… acuan skala** mengganti acuan, **Lepas acuan skala** melepaskannya. Kunci bidang lain tetap berlaku. Jika bidang acuan dihapus saat masih ada bidang lain, skala terakhir dipertahankan sampai dilepas atau diganti. Tanpa acuan atau skala tersimpan, prioritas skala awal: skala peta manual, kontrol berbeda, panjang terverifikasi, luas terkunci, lalu nilai bawaan 0,25 m/px (belum dikalibrasi).
+- Buka **Ukuran sisi, kontrol & referensi**. S1 menghubungkan titik 1 ke 2; sisi terakhir kembali ke titik 1. Masukkan panjang, sudut dalam, koordinat kontrol, kunci titik atau hubungan kesamaan yang benar-benar diketahui beserta sumbernya. Untuk impor panjang, pilih `LWPOLYLINE` tertutup bersisi lurus pada DXF meter, cocokkan titik pertama dan arah sebelum menerapkan. Bila jumlah titik berbeda, cocokkan sisi satu per satu.
+- Periksa **Residual jaringan**. Jika syarat bertentangan atau topologi tidak valid, perbaiki atau hapus referensi terkait sebelum ekspor. Residual menunjukkan kecocokan terhadap data masukan; ketelitian lapangan perlu pembanding independen.
+- X/Y satu titik hanya mengatur posisi lokal. Untuk menggunakan EPSG, masukkan minimal dua titik kontrol berbeda dalam sistem koordinat yang sama, pilih zona yang benar, lalu konfirmasi kontrol dan orientasi. Penempatan satu titik dan kontrol adalah dua mode terpisah. Tanpa verifikasi, `EPSG:23836` pada pemilih zona tidak diterapkan pada hasil.
+
+### 3. Export Data
+
+- Isi **Keterangan bidang**, pilih bidang dan format di bawah pratinjau, lalu **Unduh pilihan**, **Unduh bidang aktif** atau **Unduh semua bidang**. Mengubah pilihan tidak mengulang kalibrasi per bidang. FastAPI juga menyimpan salinan di `output/`.
+- Pratinjau dan ekspor menggunakan geometri ukur yang sama dengan tabel. Atribut `luas_m2` dihitung dari koordinat, `luas_resmi_m2` berisi nilai tersimpan bila ada. `metode`, `referensi`, `geo_status` dan `crs` menjelaskan asal hasil. Shapefile membatasi nama kolom hingga 10 karakter dan teks hingga 254 byte.
+- DXF menggunakan meter (`$INSUNITS = 6`), batas biru tertutup pada layer `PARCEL_K…` dan keterangan pada `PARCEL_INFO`. Periksa di tab **Model** AutoCAD dengan `_ZOOM` → `_Extents`, lalu pilih polyline untuk melihat luas geometrinya. GeoJSON lokal memakai koordinat planar meter dan `crs: null`; gunakan pembaca yang mendukung data lokal, bukan penampil yang mengasumsikan lintang/bujur.
+
+Lihat [laporan presisi dan perintah pengujian](LAPORAN_PRESISI.md) untuk hasil per kasus, batas metode dan cara mereproduksi uji.
 
 ---
 
 ## 3. Cara Menjalankan Aplikasi
 
+### Persiapan sejak clone baru
+
+```powershell
+python -m pip install -r requirements.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
+
 ### Opsi A: Cukup 1 Terminal (Direkomendasikan)
-Karena hasil build `frontend/dist` sudah disajikan langsung oleh FastAPI:
+FastAPI menyajikan `frontend/dist`. Jalankan kembali build setelah mengubah sumber frontend.
 
 ```powershell
 uvicorn main:app --host 127.0.0.1 --port 8501

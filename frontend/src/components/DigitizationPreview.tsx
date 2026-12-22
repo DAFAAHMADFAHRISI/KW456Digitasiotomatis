@@ -1,16 +1,17 @@
 import { useMemo } from "react";
 import { pointOnFeature, polygon } from "@turf/turf";
-import type { DetectedObjectItem, ParcelAttributes } from "../types/geospatial";
+import type { ParcelAttributes } from "../types/geospatial";
+import type { MeasuredParcel } from "../utils/measurements";
 import { openRing, type ImagePoint } from "../utils/digitizingGeometry";
 
 const WIDTH = 720;
 const HEIGHT = 280;
 const PADDING = 28;
 
-function fitParcels(parcels: DetectedObjectItem[]) {
+function fitParcels(parcels: MeasuredParcel[]) {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  const drawable = parcels.flatMap(({ id, index, pixel_points }) => {
-    const ring = openRing(pixel_points);
+  const drawable = parcels.flatMap(({ id, points }) => {
+    const ring = openRing(points);
     if (ring.length < 3 || ring.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y))) return [];
     for (const [x, y] of ring) {
       minX = Math.min(minX, x);
@@ -18,7 +19,7 @@ function fitParcels(parcels: DetectedObjectItem[]) {
       maxX = Math.max(maxX, x);
       maxY = Math.max(maxY, y);
     }
-    return [{ id, index, ring }];
+    return [{ id, ring }];
   });
   if (!drawable.length) return [];
 
@@ -28,15 +29,15 @@ function fitParcels(parcels: DetectedObjectItem[]) {
   const scale = Math.min((WIDTH - 2 * PADDING) / Math.max(1, dx), (HEIGHT - 2 * PADDING) / Math.max(1, dy));
   const left = (WIDTH - dx * scale) / 2;
   const top = (HEIGHT - dy * scale) / 2;
-  return drawable.map(({ id, index, ring }) => {
-    const points: ImagePoint[] = ring.map(([x, y]) => [left + (x - minX) * scale, top + (y - minY) * scale]);
+  return drawable.map(({ id, ring }) => {
+    const points: ImagePoint[] = ring.map(([x, y]) => [left + (x - minX) * scale, top + (maxY - y) * scale]);
     const [labelX, labelY] = pointOnFeature(polygon([[...points, points[0]]])).geometry.coordinates;
-    return { id, label: `K${index}`, labelX, labelY, points, outline: points.map((p) => p.join(",")).join(" ") };
+    return { id, label: `K${id}`, labelX, labelY, points, outline: points.map((p) => p.join(",")).join(" ") };
   });
 }
 
 export function DigitizationPreview({ parcels, activeId, attributes }: {
-  parcels: DetectedObjectItem[];
+  parcels: MeasuredParcel[];
   activeId: number;
   attributes: ParcelAttributes;
 }) {

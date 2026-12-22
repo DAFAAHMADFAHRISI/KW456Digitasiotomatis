@@ -45,7 +45,7 @@ function preservesContact(contact: Segment, nextEdges: Segment[]) {
 }
 
 // Check only changed edges. Existing shared spans should not be pulled away by a snap to another parcel.
-function preservesSharedBorders(index: SnapIndex, before: ImagePoint[], excludeId: number | null) {
+function preservesSharedBorders(index: SnapIndex, before: ImagePoint[], excludeId: number | null, repairOvershoot: boolean) {
   const cached = new Map<number, Segment[]>();
   return (after: ImagePoint[]) => {
     const next: Segment[] = after.map((p, i) => [p, after[(i + 1) % after.length]]);
@@ -56,6 +56,10 @@ function preservesSharedBorders(index: SnapIndex, before: ImagePoint[], excludeI
       let contacts = cached.get(i);
       if (!contacts) {
         contacts = index.edges.search(near([a, b], MIN_CONTACT)).features.flatMap(({ properties: { id, segment } }) => {
+          // Detector rings have the same winding. Parallel, same-direction
+          // collinear spans in an overlap are overshoots, not shared borders.
+          const [p, q] = segment;
+          if (repairOvershoot && (q[0] - p[0]) * (b[0] - a[0]) + (q[1] - p[1]) * (b[1] - a[1]) > 0) return [];
           const overlap = id !== excludeId ? contactOn([a, b], segment) : null;
           return overlap ? [overlap.segment] : [];
         });
@@ -191,8 +195,8 @@ export function snapEdge(index: SnapIndex, raw: Segment, radius: number, exclude
 
 /** Reject snaps that open shared borders or introduce or increase overlap. */
 export function createSnapGeometryCheck(index: SnapIndex, original: ImagePoint[], excludeId: number | null,
-  { preservePointContacts = true } = {}) {
-  const preserveBorders = preservesSharedBorders(index, original, excludeId);
+  { preservePointContacts = true, repairOvershoot = false } = {}) {
+  const preserveBorders = preservesSharedBorders(index, original, excludeId, repairOvershoot);
   let preservePoints: ReturnType<typeof sharedPointContacts> | undefined;
   const before = isPolygonValid(original) ? polygon([[...original, original[0]]]) : null;
   const originalBox = before ? bounds(original) : null;
@@ -206,6 +210,10 @@ export function createSnapGeometryCheck(index: SnapIndex, original: ImagePoint[]
     const after = polygon([[...next, next[0]]]);
     try {
       return neighbors.every((target) => {
+        // A clean snap needs no intersection of the *old* pair. Near-coincident
+        // unsnapped strokes can make polygon clipping of that pair singular.
+        const overlap = polygonIntersectionArea(after, target);
+        if (overlap <= 1e-6) return true;
         const id = target.properties.id;
         let previous = cached.get(id);
         if (previous === undefined) {
@@ -213,7 +221,7 @@ export function createSnapGeometryCheck(index: SnapIndex, original: ImagePoint[]
           previous = before && originalBox && (!b || boxesOverlap(originalBox, b)) ? polygonIntersectionArea(before, target) : 0;
           cached.set(id, previous);
         }
-        return polygonIntersectionArea(after, target) <= previous + 1e-6;
+        return overlap <= previous + 1e-6;
       });
     } catch {
       // If clipping cannot establish that this edit is safe, skip the snap.
