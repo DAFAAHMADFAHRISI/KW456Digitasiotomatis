@@ -136,18 +136,17 @@ export function formatNumberId(value: number, decimals = 2): string {
 }
 
 export function formatAreaM2(areaM2: number): string {
-  return formatNumberId(areaM2, 2);
+  return formatNumberId(areaM2, 4);
 }
 
 export function formatSignedDiffM2(diffM2: number): string {
-  const safe = Math.abs(diffM2) < 0.005 ? 0 : diffM2;
-  const sign = safe < 0 ? "-" : "+";
-  return `${sign}${formatNumberId(Math.abs(safe), 2)}`;
+  const magnitude = Math.abs(diffM2);
+  const value = magnitude > 0 && magnitude < 0.0001 ? magnitude.toExponential(2).replace(".", ",") : formatNumberId(magnitude, 4);
+  return `${diffM2 < 0 ? "-" : "+"}${value}`;
 }
 
 export function formatPercentId(pct: number): string {
-  const safe = Math.abs(pct) < 0.005 ? 0 : pct;
-  return formatNumberId(safe, 2);
+  return pct && Math.abs(pct) < 0.0001 ? pct.toExponential(2).replace(".", ",") : formatNumberId(pct, 4);
 }
 
 export function formatScaleMPerPx(scale: number, decimals = 4): string {
@@ -155,7 +154,7 @@ export function formatScaleMPerPx(scale: number, decimals = 4): string {
 }
 
 export function formatMeter(meters: number): string {
-  return formatNumberId(meters, 2);
+  return formatNumberId(meters, 4);
 }
 
 export function formatPixelArea(pxArea: number): string {

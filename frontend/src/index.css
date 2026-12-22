@@ -894,6 +894,12 @@ body {
   cursor: pointer;
 }
 
+.measurement-panel { margin-top: 16px; font-size: 0.875rem; }
+.measurement-panel summary { cursor: pointer; font-weight: 600; margin: 12px 0; }
+.reference-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin: 12px 0; }
+.reference-form label { flex: 1 1 140px; min-width: 0; }
+.reference-form .form-select, .reference-form .form-input { margin-top: 4px; width: 100%; }
+
 .area-lock-actions {
   display: flex;
   flex-wrap: wrap;

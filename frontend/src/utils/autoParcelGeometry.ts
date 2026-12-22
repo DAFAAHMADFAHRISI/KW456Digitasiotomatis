@@ -1,6 +1,7 @@
 import { computePixelArea, isPolygonValid, openRing, projectPointToSegment, samePoint, signedPixelArea, type ImagePoint } from './digitizingGeometry';
 import { createSnapGeometryCheck, createSnapIndex } from './polygonSnapping';
 import { luminance } from './photoEnhancement';
+import { fitNoisyStroke, median, type StrokeSamples } from './strokeProfile';
 
 const MIN_COMPACTNESS = 0.055;
 const SPIKE_DEG = 20;
@@ -106,7 +107,10 @@ function borderMatches(ring: ImagePoint[], neighbors: ReturnType<typeof createSn
       const along = ([x, y]: ImagePoint) => (x - p[0]) * ux + (y - p[1]) * uy;
       const at = (t: number): ImagePoint => [p[0] + t * ux, p[1] + t * uy];
       const start = Math.max(0, along(b)), end = Math.min(edgeLength, along(a));
-      if (end - start < Math.max(8, 0.55 * Math.min(len, edgeLength))) continue;
+      // Two staggered T junctions may share only a short middle span. In
+      // that case require subpixel agreement of both extrapolated lines.
+      const shortOverlap = end - start < 0.55 * Math.min(len, edgeLength);
+      if (end - start < 8 || (shortOverlap && [a, b].some(([x, y]) => Math.abs((x - p[0]) * uy - (y - p[1]) * ux) > 0.5))) continue;
       let supported = 0;
       for (let k = 0; k < 12; k++) {
         const anchor = at(start + (end - start) * (k + 0.5) / 12);
@@ -126,7 +130,7 @@ function borderMatches(ring: ImagePoint[], neighbors: ReturnType<typeof createSn
         }
         if (foundInk && !twoStrokes) supported++;
       }
-      if (supported < 8) continue;
+      if (supported < (shortOverlap ? 11 : 8)) continue;
       const join = (v: ImagePoint, flank: ImagePoint) => {
         if (length(v, p) <= radius) return p;
         if (length(v, q) <= radius) return q;
@@ -196,7 +200,8 @@ export function alignDetectedBorders(ring: ImagePoint[], neighbors: ReturnType<t
   // An overlapping estimate can cross the fixed outline at a false corner.
   // Keep established shared spans, but let an evidenced snap resolve the
   // crossing instead of preserving an isolated, incidental point contact.
-  const preserves = createSnapGeometryCheck(neighbors, ring, null, { preservePointContacts: !repairOverlap || noOverlap(ring) });
+  const overlapping = repairOverlap && !noOverlap(ring);
+  const preserves = createSnapGeometryCheck(neighbors, ring, null, { preservePointContacts: !overlapping, repairOvershoot: overlapping });
   const allowed = (next: ImagePoint[]) => boundedAlignment(ring, next) && supported(next) && noOverlap(next) && preserves(next);
   const all = ring.map((v, i) => updates.get(i) ?? v);
   if (updates.size && allowed(all)) return all;
@@ -255,9 +260,11 @@ export function simplifyAutoContour(raw: ImagePoint[]) {
   return null;
 }
 
-const median = (values: number[]) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
-
 export type StrokeSignal = (x: number, y: number, highlighted: boolean) => number;
+export type StrokeGrid = {
+  scaleX: number; scaleY: number; offsetX: number; offsetY: number;
+  width: number; height: number; read: StrokeSignal;
+};
 
 export function rasterStrokeSignal(read: (x: number, y: number, highlighted: boolean) => number, w: number, h: number): StrokeSignal {
   return (x, y, highlighted) => {
@@ -269,19 +276,193 @@ export function rasterStrokeSignal(read: (x: number, y: number, highlighted: boo
 }
 
 export function strokeStrength(r: number, g: number, b: number, highlighted: boolean) {
-  return highlighted ? Math.min(r, g) - b : -luminance(r, g, b);
+  // Average the two warm channels so quantization in a single channel does
+  // not displace a highlighter edge. The guide mask already identifies yellow.
+  return highlighted ? (r + g) / 2 - b : -luminance(r, g, b);
+}
+
+// Each end of the profile has three paper samples. Preserve a one-level
+// quantization step; bound an isolated speck using the other two samples.
+function paperLevel(a: number, b: number, c: number) {
+  const lo = Math.min(a, b, c), hi = Math.max(a, b, c);
+  if (hi - lo <= 1 + 1e-10) return (a + b + c) / 3;
+  const mid = a + b + c - lo - hi;
+  return (mid + Math.min(hi, mid + 2 * (mid - lo)) + Math.max(lo, mid - 2 * (hi - mid))) / 3;
+}
+
+type RepeatedStroke = {
+  line: number[]; peak: number; width: number; gradient: number; pairs: number; sensitivity: number;
+};
+
+// On a broad stroke with a repeated pixel profile, a single quantized flank
+// gradient is the only independent observation, even across hundreds of rows.
+// Pool that gradient only for strokes with matching ink, blur and width.
+// Positions and directions still come from each line's own two flanks.
+function poolStrokeGradients(strokes: RepeatedStroke[]) {
+  for (const stroke of strokes) {
+    const peers = strokes.filter((s) => s.peak === stroke.peak && Math.abs(s.width - stroke.width) < 0.1 &&
+      Math.abs(s.gradient - stroke.gradient) <= 1 + 1e-10);
+    if (peers.length < 3) continue;
+    const gradient = peers.reduce((sum, s) => sum + s.gradient * s.pairs, 0) / peers.reduce((sum, s) => sum + s.pairs, 0);
+    const correction = stroke.sensitivity * (1 / gradient - 1 / stroke.gradient);
+    if (Math.abs(correction) <= 0.05) stroke.line[2] += correction;
+  }
+}
+
+// A sparse, interpolated profile can put the centre of a sloping stroke on
+// different sides of the ink depending on pixel phase. Refine a supported
+// line on the original sample lattice, reading one row/column at a time.
+function refineStroke(a: ImagePoint, b: ImagePoint, line: number[], width: number, grid: StrokeGrid, highlighted: boolean,
+  repeated: RepeatedStroke[]) {
+  const { scaleX, scaleY, offsetX, offsetY, width: w, height: h, read: signal } = grid;
+  const vertical = Math.abs(line[0]) > Math.abs(line[1]);
+  const [nx, ny, c] = line;
+  const u = vertical ? ny : nx, v = vertical ? nx : ny;
+  const sx = vertical ? scaleY : scaleX, sy = vertical ? scaleX : scaleY;
+  const ox = vertical ? offsetY : offsetX, oy = vertical ? offsetX : offsetY;
+  const start = a[vertical ? 1 : 0], end = b[vertical ? 1 : 0];
+  const span = Math.abs(end - start), mid = (start + end) / 2;
+  if (span * sx < 36) return line;
+  const radius = Math.ceil(width * sy / (2 * Math.abs(v))) + 5;
+  if (radius > 64) return line;
+  const count = Math.min(256, Math.floor(span * sx * 0.76));
+  const profiles: ImagePoint[] = [];
+  const repeatPhase = Math.abs(u / v) * span * sy < 1e-6;
+  let repeatedFit: Omit<RepeatedStroke, 'line'> | undefined, matching = 0;
+  const values = new Float64Array(2 * radius + 1);
+  const stats: StrokeSamples = { paper: [], ink: [], widths: [], gradients: [] };
+  const raw = new Float64Array(values.length);
+  function readProfile(j: number, n: number, fraction: number) {
+    const x = Math.round(ox + sx * (mid + span * fraction * ((j + 0.5) / n - 0.5)));
+    const along = (x - ox) / sx;
+    const predicted = oy + sy * (c - u * along) / v, y = Math.round(predicted);
+    if (x < 0 || x >= (vertical ? h : w) || y - radius < 0 || y + radius >= (vertical ? w : h)) return;
+    for (let i = -radius; i <= radius; i++) {
+      raw[radius + i] = vertical ? signal(y + i, x, highlighted) : signal(x, y + i, highlighted);
+    }
+    return { along, y, predicted };
+  }
+  for (let j = 0; j < count; j++) {
+    const profile = readProfile(j, count, 0.76);
+    if (!profile) continue;
+    const { along, y, predicted } = profile;
+    // Estimate the local paper gradient independently of ink width. Reject
+    // incomplete profiles rather than treating a shadow or nearby text as ink.
+    const last = values.length - 1;
+    const left = paperLevel(raw[0], raw[1], raw[2]);
+    const right = paperLevel(raw[last], raw[last - 1], raw[last - 2]);
+    // Least-squares paper line at offsets ±(radius-1) and their neighbors.
+    // Limit the leverage of spots on the within-triplet slope estimates.
+    const trend = Math.max(-6, Math.min(6, raw[2] - raw[0])) + Math.max(-6, Math.min(6, raw[last] - raw[last - 2]));
+    const gradient = (trend + 1.5 * (last - 2) * (right - left)) / (1.5 * (last - 2) ** 2 + 4);
+    for (let i = 0; i <= last; i++) values[i] = raw[i] - ((left + right) / 2 + gradient * (i - radius));
+    const peak = Math.max(values[radius - 1], values[radius], values[radius + 1]);
+    if (peak < 6 || values[radius] < peak / 2 || Math.abs(right - left) > peak) continue;
+    const half = peak / 2;
+    let lo = radius, hi = radius;
+    while (lo > 1 && values[lo] >= half) lo--;
+    while (hi < last - 1 && values[hi] >= half) hi++;
+    if (lo < 2 || hi > last - 2) continue;
+    const l = lo + (half - values[lo]) / (values[lo + 1] - values[lo]);
+    const r = hi - (half - values[hi]) / (values[hi - 1] - values[hi]);
+    let centre = (l + r) / 2;
+    // Where the flanks are well resolved, estimate their common slope from
+    // unsaturated samples. Clipped paper/ink plateaus bias interpolation.
+    let ss = 0, sd = 0;
+    // A flat paper level and separate flanks resolve even very faint samples
+    // at the ends of a broad stroke, down to one intensity quantization step.
+    const flat = Math.abs(right - left) < 0.5 && Math.abs(values[1]) < 0.5 && Math.abs(values[last - 1]) < 0.5;
+    const margin = r - l >= 4 && flat ? 0.5 : 0.025 * peak;
+    const flanks = [];
+    for (const sign of [-1, 1]) {
+      const side = sign < 0 ? l : r;
+      let n = 0, sum = 0, contrast = 0;
+      for (let i = Math.ceil(side - 1.5); i <= side + 1.5; i++) {
+        if (sign * (i - centre) <= 0 || values[i] < margin || values[i] > peak - margin) continue;
+        n++; sum += i; contrast += sign * (values[i] - half);
+        if (i > 0 && sign * (i - 1 - centre) > 0 && values[i - 1] >= margin && values[i - 1] <= peak - margin) {
+          ss++; sd += sign * (values[i - 1] - values[i]);
+        }
+      }
+      if (n) flanks.push({ position: sum / n, contrast: contrast / n });
+    }
+    if (flanks.length === 2 && ss && sd > 0.25 * peak * ss) {
+      const fit = flanks.reduce((s, f) => s + f.position + f.contrast * ss / sd, 0) / 2;
+      if (Math.abs(fit - centre) < 0.15) {
+        centre = fit;
+        if (repeatPhase && flat && r - l >= 4 && Math.abs(centre - radius + y - predicted) < 0.75) {
+          const sensitivity = v * (flanks[0].contrast + flanks[1].contrast) / (2 * sy);
+          repeatedFit ??= { peak, width: r - l, gradient: sd / ss, pairs: ss, sensitivity };
+          if (repeatedFit.peak === peak && repeatedFit.gradient === sd / ss && repeatedFit.sensitivity === sensitivity) matching++;
+        }
+      }
+    }
+    // On a thin, parallel stroke every row samples the same pixel phase.
+    // A single resolved slope should not displace a stable two-flank centroid
+    // as strongly as independently sampled profiles on an oblique line.
+    const shift = centre - radius + y - predicted;
+    const thin = r - l < 4;
+    const singleSoftFlank = ss === 1 && sd < peak / Math.SQRT2;
+    const unresolved = !ss && (highlighted || (thin && Math.abs(shift) > 1 / 32));
+    const ambiguous = repeatPhase && (unresolved || (thin && singleSoftFlank));
+    const weight = ambiguous ? (highlighted && unresolved ? 0.5 : 1 / 3) : 1;
+    if (Math.abs(shift) < 0.75) {
+      profiles.push([(along - mid) / span, weight * shift]);
+      stats.paper.push(raw[0], raw[1], raw[2], raw[last - 2], raw[last - 1], raw[last]);
+      stats.ink.push(raw[radius]);
+      stats.widths.push(r - l);
+      stats.gradients.push(Math.max(values[lo + 1] - values[lo], values[hi - 1] - values[hi]));
+    }
+  }
+  if (profiles.length < count * 0.65) return line;
+  let offset = median(profiles.map(([, d]) => d)), slope = 0;
+  for (let pass = 0; pass < 4; pass++) {
+    const mad = median(profiles.map(([t, d]) => Math.abs(d - offset - slope * t)));
+    if (mad > 0.2) return line;
+    const cutoff = Math.max(0.06, 4 * mad);
+    let total = 0, sx = 0, sy = 0, xx = 0, xy = 0;
+    for (const [t, d] of profiles) {
+      const weight = Math.max(0, 1 - ((d - offset - slope * t) / cutoff) ** 2) ** 2;
+      total += weight; sx += weight * t; sy += weight * d; xx += weight * t * t; xy += weight * t * d;
+    }
+    if (total < count / 2 || xx * total - sx * sx < 0.02 * total * total) return line;
+    slope = (xy * total - sx * sy) / (xx * total - sx * sx);
+    offset = (sy - slope * sx) / total;
+  }
+  if (Math.abs(offset) + Math.abs(slope) / 2 > 0.5) return line;
+  const noisyFit = fitNoisyStroke(stats, () => {
+    // Extend the supported span toward the ends to better resolve tilt.
+    const samples: [number, number, number][] = [];
+    const n = Math.min(256, Math.floor(span * sx * 0.94));
+    for (let j = 0; j < n; j++) {
+      const profile = readProfile(j, n, 0.94);
+      if (!profile) continue;
+      const { along, y, predicted } = profile;
+      for (let i = -radius; i <= radius; i++) samples.push([(along - mid) / span, y + i - predicted, raw[radius + i]]);
+    }
+    return samples;
+  }, offset, slope);
+  if (noisyFit) [offset, slope] = noisyFit;
+  const normal = u - v * slope / (span * sy), norm = Math.hypot(normal, v);
+  const intercept = (c + v * (offset - slope * mid / span) / sy) / norm;
+  const refined = vertical ? [v / norm, normal / norm, intercept] : [normal / norm, v / norm, intercept];
+  if (repeatedFit && matching >= count * 0.85) repeated.push({ ...repeatedFit, line: refined });
+  return refined;
 }
 
 // Robust edge fit: bin stroke centres along each edge, then fit the inliers.
 // Discard poor longitudinal support, off-angle marks and implausible corner shifts.
 export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h: number, epsilon: number, band: number,
-  visible: Uint8Array, signal: StrokeSignal, highlighted: boolean, sourceScale: number, coarseSeed = false) {
+  visible: Uint8Array, signal: StrokeSignal, highlighted: boolean, grid: StrokeGrid, coarseSeed = false): ImagePoint[] {
+  const sourceScale = Math.max(grid.scaleX, grid.scaleY);
+  const repeated: RepeatedStroke[] = [];
   const lines = ring.map((a, i) => {
     const b = ring[(i + 1) % ring.length];
     const len = length(a, b);
     if (len < 12) return null;
     const ux = (b[0] - a[0]) / len, uy = (b[1] - a[1]) / len;
     const samples: ImagePoint[] = [];
+    const widths: number[] = [];
     const bins = Math.max(12, Math.min(30, Math.ceil(len / 7)));
     // A filtered highlighter can leave a wider interior contour than ink.
     const search = highlighted || coarseSeed ? band + 3 : band + 1;
@@ -327,6 +508,7 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
       }
       if (weight * (to - from) / steps >= 6 && Math.abs(moment / weight - centre) <= 0.85) centre = moment / weight;
       samples.push([s, centre]);
+      widths.push(hi - lo + 1);
     }
     if (samples.length < bins * 0.5 || samples[samples.length - 1][0] - samples[0][0] < len * 0.45) return null;
     const slopes = samples.flatMap(([s, d], i) => samples.slice(i + 1).filter(([t]) => t - s >= len * 0.22)
@@ -360,8 +542,10 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
     const nx = -uy * Math.cos(angle) - ux * Math.sin(angle);
     const ny = ux * Math.cos(angle) - uy * Math.sin(angle);
     const intercept = exact ? off * Math.cos(angle) : -s0 * Math.sin(angle) + d0 * Math.cos(angle);
-    return [nx, ny, nx * a[0] + ny * a[1] + intercept];
+    const line = [nx, ny, nx * a[0] + ny * a[1] + intercept];
+    return refineStroke(a, b, line, median(widths), grid, highlighted, repeated);
   });
+  poolStrokeGradients(repeated);
   if (coarseSeed && lines.some((line) => !line)) return ring;
   function hasEvidence([ax, ay]: ImagePoint, [bx, by]: ImagePoint) {
     const n = Math.max(5, Math.ceil(Math.hypot(bx - ax, by - ay) / 3));
@@ -371,6 +555,35 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
       hits += visible[y * w + x];
     }
     return hits >= 0.68 * (n + 1);
+  }
+  // A speck on the inside contour can split one continuous stroke into two
+  // long segments. Intersecting near-parallel fits would leave the raw, inset
+  // vertex in the measured outline. Propose a merge at matching joins, then
+  // require agreement to a quarter source pixel over each observed segment.
+  if (!coarseSeed && ring.length > 3 && lines.every((line) => line !== null)) {
+    const keep = ring.map((_, i) => i).filter((i) => {
+      const prev = (i + ring.length - 1) % ring.length;
+      const a = lines[prev], b = lines[i];
+      if (a[0] * b[0] + a[1] * b[1] < 0.99) return true;
+      const [x, y] = ring[i];
+      return Math.abs((a[0] - b[0]) * x + (a[1] - b[1]) * y - (a[2] - b[2])) * sourceScale > 0.25;
+    });
+    const merged = keep.map((i) => ring[i]);
+    if (keep.length < ring.length && keep.length >= 3 && usableAutoRing(merged)) {
+      const fit = restoreCorners(merged, ink, w, h, epsilon, band, visible, signal, highlighted, grid, true);
+      if (fit !== merged && fit.length === keep.length && keep.every((from, i) => {
+        const j = (i + 1) % keep.length, to = keep[j];
+        if ((from + 1) % ring.length === to) return true;
+        for (let k = from; k !== to; k = (k + 1) % ring.length) {
+          const [nx, ny, c] = lines[k];
+          for (const index of [k, (k + 1) % ring.length]) {
+            const projection = projectPointToSegment(ring[index], fit[i], fit[j]);
+            if (!projection || Math.abs(nx * projection.point[0] + ny * projection.point[1] - c) * sourceScale > 0.25) return false;
+          }
+        }
+        return hasEvidence(fit[i], fit[j]);
+      })) return fit;
+    }
   }
   // Closing may bevel a true corner. Replace the short diagonal with the
   // intersection of its supported flanking lines, not by dropping an endpoint.
@@ -394,7 +607,7 @@ export function restoreCorners(ring: ImagePoint[], ink: Uint8Array, w: number, h
       !hasEvidence(ring[i], p) || !hasEvidence(p, ring[j])) continue;
     const repaired = ring.flatMap((q, k) => k === i ? [p] : k === j ? [] : [q]);
     if (usableAutoRing(repaired) && Math.abs(computePixelArea(repaired) / computePixelArea(ring) - 1) <= 0.06) {
-      return restoreCorners(repaired, ink, w, h, epsilon, band, visible, signal, highlighted, sourceScale, coarseSeed);
+      return restoreCorners(repaired, ink, w, h, epsilon, band, visible, signal, highlighted, grid, coarseSeed);
     }
   }
   const next = ring.map((p, i): ImagePoint => {

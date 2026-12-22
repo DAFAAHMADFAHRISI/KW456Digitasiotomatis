@@ -34,8 +34,14 @@ export function openRing(points: ImagePoint[]) {
 }
 
 export function signedPixelArea(points: ImagePoint[]): number {
-  let sum = 0;
-  for (let i = 1; i + 1 < points.length; i++) sum += cross(points[0], points[i], points[i + 1]);
+  // Translate before taking products, then compensate the sum for long/concave rings.
+  let sum = 0, correction = 0;
+  for (let i = 1; i + 1 < points.length; i++) {
+    const term = cross(points[0], points[i], points[i + 1]) - correction;
+    const next = sum + term;
+    correction = (next - sum) - term;
+    sum = next;
+  }
   return sum / 2;
 }
 
@@ -47,7 +53,7 @@ export function computeCalibratedArea(points: ImagePoint[], areaFactor: number):
   return computePixelArea(points) * areaFactor;
 }
 
-function segmentsIntersect(a: ImagePoint, b: ImagePoint, c: ImagePoint, d: ImagePoint) {
+export function segmentsIntersect(a: ImagePoint, b: ImagePoint, c: ImagePoint, d: ImagePoint) {
   const direction = (x: number) => x > EPSILON ? 1 : x < -EPSILON ? -1 : 0;
   const inBounds = (p: ImagePoint, q: ImagePoint, r: ImagePoint) =>
     r.every((v, i) => v >= Math.min(p[i], q[i]) - EPSILON && v <= Math.max(p[i], q[i]) + EPSILON);
@@ -62,11 +68,11 @@ function backtracks(a: ImagePoint, b: ImagePoint, c: ImagePoint) {
     (a[0] - b[0]) * (c[0] - b[0]) + (a[1] - b[1]) * (c[1] - b[1]) > 0;
 }
 
-export function isPolygonValid(points: ImagePoint[]) {
+export function isPolygonValid(points: ImagePoint[], minArea = 1) {
   const n = points.length;
   if (n < 3 || points.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y))) return false;
   const area = computePixelArea(points);
-  if (!Number.isFinite(area) || area < 1) return false;
+  if (!Number.isFinite(area) || area < minArea) return false;
   for (let i = 0; i < n; i++) {
     const a = points[i];
     const b = points[(i + 1) % n];

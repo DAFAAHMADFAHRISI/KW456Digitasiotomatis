@@ -80,7 +80,7 @@ const change = (selector, value) => evaluate((selector, value) => {
 const polygons = () => evaluate(() => [...document.querySelectorAll('.stage-svg polygon')].map((element) => ({
   id: element.dataset.parcel, text: element.getAttribute('points'), size: element.points.numberOfItems,
 })));
-const table = () => evaluate(() => Object.fromEntries([...document.querySelectorAll('.data-table tbody tr')].map((row) => {
+const table = () => evaluate(() => Object.fromEntries([...document.querySelectorAll('section.card > .table-wrap > .data-table tbody tr')].map((row) => {
   const [id, estimated, official, , lock] = [...row.cells].map((cell) => cell.textContent.trim());
   return [id, { estimated: Number(estimated.replaceAll('.', '').replace(',', '.')), official, lock }];
 })));
@@ -93,18 +93,31 @@ function geometryArea(ring) {
   }, 0)) / 2;
 }
 
-async function saveCalibrationSnapshot(label, referenceArea, referenceId = 'K1') {
+async function saveCalibrationSnapshot(label, referenceArea, referenceId = 'K1', since = 0) {
   if (!traceDir) return;
-  const { data } = await until(() => traces.findLast(({ tag, data }) => tag === '[digitasi:calibration]' &&
+  const { data } = await until(() => traces.slice(since).findLast(({ tag, data }) => tag === '[digitasi:calibration]' &&
     data.referenceId === referenceId && data.referenceAreaM2 === referenceArea), 'waiting for runtime calibration trace');
   const displayed = await table();
-  assert.equal(data.function, 'computeCalibratedArea');
+  assert.equal(data.function, 'measure');
+  assert.equal(data.model, 'joint-network');
   assert.equal(data.coordinateSource, 'editor-original-image-px');
   for (const parcel of data.parcels) {
     assert.equal(displayed[parcel.id].estimated, Number(parcel.displayedArea.replaceAll('.', '').replace(',', '.')));
   }
   await writeFile(join(traceDir, `${label}.json`), JSON.stringify(data, null, 2));
   return data;
+}
+
+// Quantify predictions separately from UI behavior. Use the unrounded runtime
+// area when tracing; never enter the target's area in the calibration form.
+async function reportPrediction(label, id, truth, referenceArea, since) {
+  const snapshot = await saveCalibrationSnapshot(label, referenceArea, 'K1', since);
+  const row = (await table())[id];
+  assert.equal(row.official, '—');
+  const predicted = snapshot ? snapshot.parcels.find((p) => p.id === id).calculatedAreaM2 : row.estimated;
+  const error = Math.abs(predicted - truth);
+  console.log('Chrome prediction:', JSON.stringify({ label, id, truth, predicted, error, within01: error <= 0.1, within001: error <= 0.01 }));
+  return error;
 }
 
 const move = (type, x, y, extra = {}) => send('Input.dispatchMouseEvent', { type, x, y, ...extra });
@@ -245,6 +258,7 @@ async function checkAdaptivePick() {
   const before = (await polygons())[0];
   const calibration = (await table()).K1;
   await button('Pilih Bidang');
+  const since = traces.length;
   await imageClick(286.5, 140.5);
   await until(async () => Object.keys(await table()).join() === 'K1,K2', 'recovering the adjacent parcel with one click');
   const after = await polygons();
@@ -252,7 +266,8 @@ async function checkAdaptivePick() {
   assert.deepEqual((await table()).K1, calibration);
   assert.equal(after.find(({ id }) => id === '2').size, 7);
   const truth = 1252 * 49582.5 / (129 * 230);
-  assert.ok(Math.abs((await table()).K2.estimated - truth) <= 2, JSON.stringify(await table()));
+  const pickError = await reportPrediction('one-click-concave', 'K2', truth, 1252, since);
+  assert.ok(pickError <= 0.1, `Recovered concave parcel error: ${pickError} m²`);
   if (traceDir) {
     const pick = traces.findLast(({ tag, data }) => tag === '[digitasi:detector]' && data.mode === 'pick')?.data;
     assert.ok(pick?.attempts?.at(-1).accepted);
@@ -360,6 +375,14 @@ try {
   await change('#official-area', '1095.1234');
   await button('Simpan Luas K2');
   assert.equal((await table()).K2.estimated, unlocked.K2.estimated, 'saving secondary area must not recalibrate an unlocked map');
+  const comparison = await table();
+  await button('Jadikan K2 acuan skala');
+  assert.equal((await table()).K2.estimated,1095.1234);
+  assert.notEqual((await table()).K1.estimated,1200);
+  await button('Lepas acuan skala');
+  assert.match(await evaluate(()=>document.querySelector('.scale-readout').textContent),/belum dikalibrasi/);
+  await button('Undo'); await button('Undo');
+  assert.deepEqual(await table(),comparison);
   const toggleLock = () => evaluate(() => document.querySelector('form .radio-option input').click());
   await change('#calibration-parcel', '1');
   await toggleLock(); await button('Simpan Luas K1');
@@ -370,6 +393,11 @@ try {
   assert.match(locked.K2.lock, /Terkunci/);
   assert.equal(locked.K1.estimated, 1200);
   assert.equal(locked.K1.official, '1.200');
+  assert.equal(locked.K2.estimated, 1095.1234);
+  await button('Undo');
+  assert.deepEqual((await table()).K2.estimated, unlocked.K2.estimated);
+  await button('Redo');
+  assert.deepEqual(await table(), locked);
 
   await button('Digitasi Otomatis');
   const before = await polygons();
@@ -433,8 +461,10 @@ try {
   assert.equal(features.length, 1);
   assert.equal(features[0].properties.id, 'K2');
   assert.equal(features[0].properties.luas_resmi_m2, 1095.1234);
-  assert.ok(Math.abs(features[0].properties.luas_m2 - 1089) < 5);
-  assert.equal(features[0].properties.geo_status, 'provisional_origin');
+  assert.ok(Math.abs(features[0].properties.luas_m2 - 1095.1234) < 1e-7);
+  assert.equal(features[0].properties.geo_status, 'local');
+  assert.equal(features[0].properties.metode, 'rekonstruksi');
+  assert.equal(features[0].properties.crs, 'LOCAL_M');
   assert.ok(Math.abs(geometryArea(features[0].geometry.coordinates[0]) - features[0].properties.luas_m2) < 1e-6);
   await change('#export-format', 'dxf');
   await button('Unduh pilihan');
@@ -461,7 +491,7 @@ try {
       const { table_name } = geopackage.prepare("SELECT table_name FROM gpkg_contents WHERE data_type = 'features'").get();
       const parcels = geopackage.prepare(`SELECT id, luas_m2, geo_status FROM "${table_name.replaceAll('"', '""')}"`).all();
       assert.deepEqual(parcels.map(({ id }) => id), ['K2']);
-      assert.equal(parcels[0].geo_status, 'provisional_origin');
+      assert.equal(parcels[0].geo_status, 'local');
       assert.ok(Math.abs(parcels[0].luas_m2 - features[0].properties.luas_m2) < 1e-9);
     } finally {
       geopackage.close();
@@ -469,13 +499,16 @@ try {
   }
   await button('Kalibrasi & CRS');
   await button('Tetapkan K2 sebagai acuan');
-  assert.equal((await table()).K2.estimated, 1095.12);
+  assert.equal((await table()).K2.estimated, 1095.1234);
   assert.equal(await evaluate(() => document.querySelector('.scale-readout').textContent.includes('Acuan K2')), true);
   await button('Digitasi Otomatis');
   await upload(false);
   await button('Kalibrasi & CRS');
+  const beforeSmall = traces.length;
   await change('#official-area', '1200');
   await toggleLock(); await button('Simpan Luas K1');
+  const triangleRatio = (118 * 117 - 16 * 27) / (2 * 120 * 100);
+  await reportPrediction('small-triangle', 'K3', 1200 * triangleRatio, 1200, beforeSmall);
   await change('#calibration-parcel', '3');
   await change('#official-area', '600');
   await toggleLock(); await button('Simpan Luas K3');
@@ -501,7 +534,7 @@ try {
   assert.deepEqual(edited.K1, finalAreas.K1);
   assert.deepEqual(edited.K2, finalAreas.K2);
   assert.equal(edited.K3.official, finalAreas.K3.official);
-  assert.notEqual(edited.K3.estimated, finalAreas.K3.estimated);
+  assert.equal(edited.K3.estimated, 600, 'lock survives an explicit image vertex drag');
   await button('Digitasi Otomatis');
   await button('Undo');
   assert.deepEqual(await polygons(), priorEdit);
@@ -518,9 +551,136 @@ try {
   await choosePhoto(false, true);
   await checkUpload(false, true);
   const original = Object.fromEntries((await polygons()).map(({ id, text }) => [id, text]));
-  assert.equal(original['1'].split(' ').filter((point) => original['2'].split(' ').includes(point)).length, 2, JSON.stringify(original));
+  const shared = (rings) => rings['1'].split(' ').filter((point) => rings['2'].split(' ').includes(point));
+  const sharedPoints = shared(original);
+  assert.equal(sharedPoints.length, 2, JSON.stringify(original));
   const sharedAreas = await table();
   await change(activeSelect, '1');
+  const imageRings = async () => Object.fromEntries((await polygons()).map(({ id, text }) => [id, text]));
+  const [a,b] = sharedPoints.map((s) => s.split(',').map(Number));
+  for (const [px,py] of [a,[(a[0]+b[0])/2,(a[1]+b[1])/2]]) {
+    const [x,y] = await evaluate((px,py) => {
+      const svg = document.querySelector('.stage-svg');
+      svg.closest('.editor-canvas-card').scrollIntoView({block:'center'});
+      const p = new DOMPoint(px,py).matrixTransform(svg.getScreenCTM());
+      return [p.x,p.y];
+    },px,py);
+    await move('mousePressed', x,y,{button:'left',buttons:1,clickCount:1});
+    await move('mouseMoved', x+17,y,{button:'left',buttons:1});
+    await move('mouseReleased', x+17,y,{button:'left',clickCount:1});
+    const moved = await imageRings();
+    assert.equal(shared(moved).length,2);
+    assert.equal(shared(moved).filter(p=>sharedPoints.includes(p)).length,px===a[0] && py===a[1] ? 1 : 0);
+    assert.notEqual(moved['2'],original['2']);
+    await button('Undo');
+    assert.deepEqual(await imageRings(),original);
+  }
+  await button('Kalibrasi & CRS');
+  await change('#official-area','98'); await toggleLock(); await button('Simpan Luas K1');
+  await change('#calibration-parcel','2');
+  assert.ok(Math.abs((await table()).K2.estimated-98)>1);
+  await change('#official-area','98'); await toggleLock(); await button('Simpan Luas K2');
+  const addLength = async (i,value) => {
+    await evaluate(()=>{ document.querySelector('.measurement-panel').open = true; });
+    await change('select[aria-label="Nomor sisi atau titik"]',String(i));
+    await change('.measurement-panel input[name=value]',String(value));
+    await button('Terapkan referensi');
+  };
+  const sideIndex = (id) => {
+    const ring=original[id].split(' ');
+    return ring.findIndex((p,i)=>sharedPoints.includes(p) && sharedPoints.includes(ring[(i+1)%ring.length]));
+  };
+  await addLength(sideIndex('2'),14.15);
+  const adjusted = await table();
+  assert.equal(adjusted.K2.estimated,98); assert.equal(adjusted.K1.estimated,98);
+  await change('#calibration-parcel','1');
+  assert.match(await evaluate((i)=>document.querySelectorAll('.measurement-panel tbody tr')[i].textContent, sideIndex('1')),/14,15Terverifikasi/);
+  await button('Digitasi Otomatis');
+  await change(activeSelect,'2'); await button('Gambar ulang');
+  for (const p of [[192,66],[279,66],[279,206],[192,206]]) await imageClick(...p);
+  await button('Selesai Gambar');
+  assert.match(await evaluate(()=>document.querySelector('[role=alert]')?.textContent),/penomoran vertex/);
+  await setMode('Geser vertex / sisi');
+  assert.deepEqual(await imageRings(),original);
+  await button('Kalibrasi & CRS'); await change('#calibration-parcel','1');
+  await addLength(sideIndex('1'),14.25);
+  assert.match(await evaluate(()=>document.querySelector('[role=alert]')?.textContent),/konflik panjang/);
+  await button('Export Data');
+  assert.equal(await evaluate(()=>[...document.querySelectorAll('.export-download-actions button')].every(b=>b.disabled)),true);
+  await button('Kalibrasi & CRS'); await button('Undo');
+  assert.deepEqual(await table(),adjusted);
+  await button('Export Data');
+  await change('input[placeholder="Contoh: maman"]','Uji ukur');
+  await change('#export-format','geojson'); await change('#export-filename','shared_geometry');
+  await button('Unduh pilihan');
+  const measured = JSON.parse(await readExport('.geojson','shared_geometry'));
+  for (const id of ['1','2']) {
+    const {geometry,properties} = measured.features.find(f=>f.properties.id===`K${id}`);
+    const ring = geometry.coordinates[0], i = sideIndex(id);
+    assert.ok(Math.abs(geometryArea(ring)-98)<1e-7);
+    assert.ok(Math.abs(Math.hypot(ring[i][0]-ring[i+1][0],ring[i][1]-ring[i+1][1])-14.15)<1e-8);
+    assert.equal(properties.metode,'rekonstruksi');
+  }
+  await button('Digitasi Otomatis');
+  assert.deepEqual(await imageRings(),original,'joint reconstruction must leave the image unchanged');
+  const previewLengths = await evaluate(()=>[...document.querySelectorAll('.cal-side-chip')].map(el=>el.textContent));
+  assert.match(previewLengths[sideIndex('1')],/14,1500 m ✓/);
+  await button('Simpan Garis');
+  const archiveName = 'peta-bersebelahan';
+  const saved = await JSZip.loadAsync(await readExport('.digitasi.zip',archiveName));
+  const project = JSON.parse(await saved.file('project.json').async('text'));
+  assert.equal(project.settings.observations[0].value,14.15);
+  assert.equal(project.measurement.parcels.length,3);
+  project.measurement.parcels[0].area = 123456;
+  saved.file('project.json',JSON.stringify(project));
+  const archivePath = join(downloadDir,'reload.digitasi.zip');
+  await writeFile(archivePath,await saved.generateAsync({type:'nodebuffer'}));
+  await upload(false);
+  const requestCount = await evaluate(()=>window.photoRequests.length);
+  const root = (await send('DOM.getDocument')).root;
+  const input = await send('DOM.querySelector',{nodeId:root.nodeId,selector:'#open-project'});
+  await send('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[archivePath]});
+  await until(async ()=>(await table()).K1?.official==='98','reloading saved project');
+  assert.deepEqual(await imageRings(),original);
+  assert.deepEqual(await table(),adjusted,'recompute, never trust the saved numeric snapshot');
+  assert.deepEqual(await evaluate(n=>window.photoRequests.slice(n),requestCount),[['peta-bersebelahan.png','load']]);
+  await button('Export Data');
+  assert.equal(await evaluate(()=>document.querySelector('input[placeholder="Contoh: maman"]').value),'Uji ukur');
+  await change('#export-format','geojson'); await change('#export-filename','shared_reloaded');
+  await button('Unduh pilihan');
+  assert.deepEqual(JSON.parse(await readExport('.geojson','shared_reloaded')).features,measured.features);
+  await button('Digitasi Otomatis');
+  await choosePhoto(false,true); await checkUpload(false,true);
+  assert.deepEqual(await table(),sharedAreas);
+  await button('Kalibrasi & CRS');
+  await evaluate(()=>[...document.querySelectorAll('label.radio-option')].find(el=>el.textContent.includes('Isi koordinat titik acuan')).querySelector('input').click());
+  const anchorFields = 'section.card .grid-2-col';
+  await change(`${anchorFields} > div:first-child input`,'409987.125');
+  await change(`${anchorFields} > div:last-child input`,'9200123.5');
+  await button('Digitasi Otomatis');
+  const [ax,ay] = await evaluate(()=>{
+    const ring=document.querySelector('.stage-svg polygon[data-parcel="1"]');
+    ring.closest('.editor-canvas-card').scrollIntoView({block:'center'});
+    const p=ring.points.getItem(0).matrixTransform(ring.getScreenCTM());
+    return [p.x,p.y];
+  });
+  await move('mousePressed',ax,ay,{button:'left',buttons:1,clickCount:1});
+  await move('mouseMoved',ax+18,ay+14,{button:'left',buttons:1});
+  await move('mouseReleased',ax+18,ay+14,{button:'left',clickCount:1});
+  assert.notEqual((await imageRings())['1'].split(' ')[0],original['1'].split(' ')[0]);
+  await button('Export Data'); await change('#export-format','geojson'); await change('#export-filename','placed');
+  await button('Unduh semua bidang');
+  const placed=JSON.parse(await readExport('.geojson','placed'));
+  assert.equal(placed.crs,null);
+  assert.equal(placed.features[0].properties.geo_status,'local_placed');
+  assert.deepEqual(placed.features[0].geometry.coordinates[0][0],[409987.125,9200123.5]);
+  await button('Digitasi Otomatis'); await button('Undo');
+  dialogAction='accept'; await button('Hapus Bidang');
+  assert.match(dialogs.at(-1),/Penempatan satu titik/);
+  await button('Undo');
+  assert.deepEqual(await imageRings(),original);
+  await choosePhoto(false,true); await checkUpload(false,true);
+  console.log('Chrome metric panel, shared vertex/edge edits, conflict, unchanged overlay and project reload passed.');
   await setMode('Tambah vertex');
   for (const index of [0, 1, 2, 3]) {
     const [x, y] = await evaluate((index) => {
@@ -678,10 +838,13 @@ try {
     assert.ok(large['1'].some(([u, v]) => Math.hypot(x - u, y - v) < 0.5), JSON.stringify(large['1']));
   }
   await button('Kalibrasi & CRS');
+  const beforeLarge = traces.length;
   await change('#official-area', '1252');
   await button('Simpan Luas K1');
   const nativePrediction = (await table()).K2.estimated;
-  assert.ok(Math.abs(nativePrediction - 1252 * 121 * 90 / (120 * 100)) < 0.2, JSON.stringify({ nativePrediction, large }));
+  assert.ok(Math.abs(nativePrediction - 1252 * 121 * 90 / (120 * 100)) <= 0.1, JSON.stringify({ nativePrediction, large }));
+  const triangleError = await reportPrediction('large-triangle', 'K3', 1252 * triangleRatio, 1252, beforeLarge);
+  assert.ok(triangleError <= 0.1, `Large image triangle error: ${triangleError} m²`);
   console.log('Chrome large-photo native corner localization and calibration passed.');
   if (traceDir) {
     const detector = traces.findLast(({ tag }) => tag === '[digitasi:detector]')?.data;
@@ -693,7 +856,7 @@ try {
     const traceExport = traces.findLast(({ tag }) => tag === '[digitasi:export]')?.data;
     const expectedExport = process.env.DIGITASI_TEST_BACKEND ? 'backend' : 'browser';
     assert.equal(traceExport?.source, expectedExport);
-    assert.equal(traceExport.function, expectedExport === 'backend' ? 'export_parcel_batch:uniform-area-v1' : 'projectParcels');
+    assert.equal(traceExport.function, expectedExport === 'backend' ? 'export_parcel_batch:measurement-v2' : 'projectParcels');
     const state = await evaluate(async () => ({
       scripts: [...document.scripts].filter(({ src }) => src).map(({ src }) => src),
       serviceWorkers: (await navigator.serviceWorker?.getRegistrations())?.length ?? 0,
@@ -710,7 +873,7 @@ try {
     const { features } = JSON.parse(exported);
     for (const { id, calculatedAreaM2 } of automatic.parcels) {
       const feature = features.find(({ properties }) => properties.id === id);
-      assert.equal(feature.properties.luas_m2, calculatedAreaM2);
+      assert.ok(Math.abs(feature.properties.luas_m2 - calculatedAreaM2) < 1e-9);
       assert.ok(Math.abs(geometryArea(feature.geometry.coordinates[0]) - calculatedAreaM2) < 1e-6);
     }
     await writeFile(join(traceDir, 'synthetic-auto.geojson'), exported);
@@ -807,29 +970,34 @@ try {
         'Match the overlay to the CAD before setting DIGITASI_CAD_REFERENCE_ID and DIGITASI_CAD_TARGET_ID to distinct editor numbers.');
       const referenceLabel = `K${referenceId}`;
       const targetLabel = `K${targetId}`;
+      const referenceArea = Number(process.env.DIGITASI_CAD_REFERENCE_M2);
+      assert.ok(Number.isFinite(referenceArea) && referenceArea > 0, 'Set DIGITASI_CAD_REFERENCE_M2 from the verified document.');
+      const since = traces.length;
       await change('#calibration-parcel', referenceId);
-      await change('#official-area', '1252');
+      await change('#official-area', String(referenceArea));
       await button(`Simpan Luas ${referenceLabel}`);
       const calibrated = await table();
       assert.equal(calibrated[targetLabel].official, '—');
-      const actualTrace = await saveCalibrationSnapshot('cad-auto', 1252, referenceLabel);
+      const actualTrace = await saveCalibrationSnapshot('cad-auto', referenceArea, referenceLabel, since);
       await button('Export Data');
       await change('#export-format', 'geojson');
       await change('#export-filename', 'evaluasi_cad');
       await button('Unduh semua bidang');
       const dataset = JSON.parse(await readExport('.geojson', 'evaluasi_cad'));
-      assert.equal(dataset.crs.properties.name, 'EPSG:23836');
-      const k2 = dataset.features.find(({ properties }) => properties.id === targetLabel);
-      const predicted = k2.properties.luas_m2;
-      const error = Math.abs(predicted - 1089);
-      assert.ok(Math.abs(calibrated[targetLabel].estimated - predicted) <= 0.005000001);
-      assert.ok(Math.abs(geometryArea(k2.geometry.coordinates[0]) - predicted) < 1e-6);
+      assert.equal(dataset.crs, null);
+      const target = dataset.features.find(({ properties }) => properties.id === targetLabel);
+      assert.equal(target.properties.luas_resmi_m2, undefined);
+      const predicted = target.properties.luas_m2;
+      const truth = Number(process.env.DIGITASI_CAD_TARGET_M2);
+      assert.ok(Number.isFinite(truth) && truth > 0, 'Set DIGITASI_CAD_TARGET_M2 for comparison after export.');
+      const error = Math.abs(predicted - truth);
+      assert.ok(Math.abs(calibrated[targetLabel].estimated - predicted) <= 0.000000501);
+      assert.ok(Math.abs(geometryArea(target.geometry.coordinates[0]) - predicted) < 1e-6);
       if (actualTrace) assert.ok(Math.abs(actualTrace.parcels.find(({ id }) => id === targetLabel).calculatedAreaM2 - predicted) < 1e-6);
       if (traceDir) await writeFile(join(traceDir, 'cad-runtime.json'), JSON.stringify(traces, null, 2));
-      console.log('AutoCAD K2:', { referenceLabel, targetLabel, predicted, error, relativePct: error / 1089 * 100,
-        previousPrediction: 1114.88, previousError: 25.88, processingMs,
-        vertices: k2.geometry.coordinates[0].length - 1 });
-      assert.ok(error <= 2, `AutoCAD K2 absolute error: ${error} m² (target ≤2 m²)`);
+      console.log('CAD comparison:', { referenceLabel, referenceArea, targetLabel, truth, predicted, error,
+        relativePct: error / truth * 100, processingMs, vertices: target.geometry.coordinates[0].length - 1 });
+      assert.ok(error <= 0.1, `${targetLabel} absolute error: ${error} m² (target ≤0.1 m²)`);
     }
   }
 } finally {

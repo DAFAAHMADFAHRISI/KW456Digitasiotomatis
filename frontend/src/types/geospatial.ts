@@ -76,6 +76,16 @@ export interface ExportParcel {
   parcel_id: number;
   k_id: string;
   pixel_points: [number, number][];
+  measurement?: {
+    points: [number, number][]; // Local metres, Y up; add the common origin exactly once.
+    nodes: number[];
+    starts: number[];
+    area: number;
+    lengths: number[];
+    method: string;
+    sources: string[];
+    constrained: boolean;
+  };
   official_area_m2?: number;
   attributes: ParcelAttributes;
 }
@@ -86,6 +96,8 @@ export interface BatchExportPayload {
   meters_per_pixel: number;
   area_scale_factor?: number;
   projected_crs: string;
+  georeferenced?: boolean;
+  control_points?: { node: number; pixel: [number, number]; xy: [number, number] }[];
   custom_filename: string;
   export_format: ExportFormat;
   anchor_x: number | null;

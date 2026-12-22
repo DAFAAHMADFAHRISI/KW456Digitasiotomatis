@@ -67,7 +67,7 @@ test('one click recovers a weak, concave neighbor without editing the existing p
     assert.ok(actual, name);
     assert.equal(actual.length, right.length, name);
     assert.ok(boundaryPx < 0.12, name);
-    assert.ok(areaError <= 2, name);
+    assert.ok(areaError <= 0.1, `${name}: ${areaError} m²`);
     assert.equal(intersection(actual, shared), 0, name);
     assert.equal(actual.filter((p) => existing.includes(p)).length, 2, name);
     assert.deepEqual(existing, [...shared].reverse());
@@ -140,7 +140,7 @@ function distanceToLine([ax, ay], [bx, by], x, y) {
   return Math.hypot(x - ax - t * dx, y - ay - t * dy);
 }
 
-function raster({ paper = 230, depth = 166, width = 2.8, softness = 0.4, shadow = false, noise = false,
+function raster({ paper = 230, depth = 166, width = 2.8, softness = 0.4, shadow = false, noise = false, seed = 2026,
   lines = grid, yellow = false, w = 480, h = 360 } = {}) {
   const intensity = new Float32Array(w * h);
   const labels = noise ? [line(100, 100, 110, 100), line(100, 107, 110, 107), line(100, 114, 110, 114), line(110, 100, 110, 114),
@@ -155,7 +155,7 @@ function raster({ paper = 230, depth = 166, width = 2.8, softness = 0.4, shadow 
     }
   }
   const data = new Uint8ClampedArray(w * h * 4);
-  let random = 2026;
+  let random = seed;
   for (let i = 0; i < w * h; i++) {
     const x = i % w, y = Math.floor(i / w);
     random = (Math.imul(1664525, random) + 1013904223) >>> 0;
@@ -286,7 +286,7 @@ for (const [name, options] of Object.entries(cases)) {
     assert.equal(after.matched, 4, name);
     assert.equal(after.false, 0, name);
     assert.ok(after.vertices <= 20 && after.error < 2 && after.sharedGap <= 2, JSON.stringify(after));
-    assert.ok(areaAccuracy(result.rings, reference).max <= 2, name);
+    assert.ok(areaAccuracy(result.rings, reference).max <= 0.1, name);
     if (['dark', 'bright', 'lowContrast', 'blur'].includes(name)) assert.ok(after.matched >= before.matched);
     if (name === 'normal') t.diagnostic('Auto Enhance preserved the source pixels.');
   });
@@ -377,7 +377,7 @@ test('large photo fits native pixels and maps corners to the editor without a ha
   t.diagnostic(JSON.stringify({ before, after, previous }));
   assert.deepEqual(after.vertices, [4, 4, 3]);
   assert.ok(after.boundaryPx < before.boundaryPx && after.maxCornerPx < before.maxCornerPx);
-  assert.ok(after.boundaryPx < 0.25 && after.maxCornerPx < 0.65 && after.max <= 2);
+  assert.ok(after.boundaryPx < 0.25 && after.maxCornerPx < 0.65 && after.max <= 0.01);
   assert.equal(intersection(rings[0], rings[1]), 0);
   assert.equal(rings[0].filter((p) => rings[1].some((q) => p[0] === q[0] && p[1] === q[1])).length, 2);
   const existing = structuredClone(rings[0]);
@@ -437,7 +437,7 @@ test('subpixel corners improve held-out area prediction across unequal parcels',
       console.log('Held-out areas', JSON.stringify({ before: previous && { ...areaAccuracy(previous, targets), ms: performance.now() - startBaseline },
         after: { ...after, ms }, verticesPx: { reference: targets[0], previous: previous?.[0], detected: rings[0] } }));
     }
-    assert.ok(after.max <= 2, JSON.stringify({ after, rings }));
+    assert.ok(after.max <= 0.1, JSON.stringify({ after, rings }));
   }
 });
 
@@ -479,16 +479,43 @@ test('subpixel precision on fractional lines with different blur and ink contras
       t.diagnostic(JSON.stringify({ precision: name, referenceM2: 1252, truthsM2: targets.slice(1).map((ring) => computePixelArea(ring) * knownScale),
         before, after: { ms, ...actual } }));
     }
-    if (name === 'validation-yellow') {
-      assert.equal(topology.false + topology.invalid + topology.overlap, 0, name);
-      // This low-contrast raster remains a detection limitation of both versions.
-      assert.ok(topology.matched >= 3, name);
-      continue;
-    }
     assert.equal(topology.matched, targets.length, name);
     assert.equal(topology.false + topology.invalid + topology.overlap, 0, name);
     assert.deepEqual(actual.vertices, [4, 4, 3, 5], name);
-    assert.ok(actual.max <= 2 && actual.boundaryPx < 0.1, JSON.stringify({ name, actual }));
+    assert.ok(actual.max <= 0.1 && actual.boundaryPx < 0.1, JSON.stringify({ name, actual }));
+  }
+});
+
+test('a supported shallow bend is not a redundant contour vertex', () => {
+  const outline = [[48, 74], [217, 49], [413, 72], [408, 271], [53, 265]];
+  const lines = outline.map((p, i) => [p, outline[(i + 1) % outline.length]]);
+  const scan = raster({ lines, width: 3.6, softness: 1.75, depth: 54 });
+  const { rings } = createParcelDetector({ ...scan, data: enhancePhoto(scan).data }, scan.data)();
+  assert.equal(rings.length, 1);
+  assert.equal(rings[0].length, 5);
+  assert.ok(rings[0].some(([x, y]) => Math.hypot(x - 217.5, y - 49.5) < 0.1));
+});
+
+test('independent noise realizations: measure prediction spread on a different drawing', (t) => {
+  const drawing = [[[42.17, 51.19], [141.63, 41.75], [149.33, 152.48], [31.26, 139.74]],
+    [[191.68, 48.96], [304.11, 66.03], [282.91, 159.84], [173.54, 132.41]],
+    [[360.35, 41.52], [437.49, 145.95], [327.83, 167.22]],
+    [[59.11, 208.51], [222.63, 194.21], [263.37, 264.86], [169.56, 322.22], [47.36, 302.67]]];
+  const lines = drawing.flatMap((r) => r.map((p, i) => [p, r[(i + 1) % r.length]]));
+  const targets = imageRings(drawing), factor = 1252 / computePixelArea(targets[0]);
+  const regression = [17, 41, 83, 157, 311, 617];
+  const holdout = [991, 1543, 2221, 3079, 4999, 6997];
+  for (const seed of [...regression, ...holdout]) {
+    const scan = raster({ lines, depth: 54, width: 3.6, softness: 1.75, noise: true, seed });
+    const result = createParcelDetector({ ...scan, data: enhancePhoto(scan).data }, scan.data)();
+    const after = areaAccuracy(result.rings, targets, factor);
+    const before = baseline && areaAccuracy(detectBaseline(scan), targets, factor);
+    t.diagnostic(JSON.stringify({ noiseSeed: seed, holdout: holdout.includes(seed), referenceM2: 1252, before, after }));
+    const topology = measure(result.rings, targets, 0);
+    assert.equal(topology.missed + topology.false + topology.invalid + topology.overlap, 0, `seed ${seed}`);
+    assert.deepEqual(after.vertices, [4, 4, 3, 5], `seed ${seed}`);
+    assert.ok(after.boundaryPx < 0.1, `seed ${seed}`);
+    if (regression.includes(seed)) assert.ok(after.max <= 0.1, `seed ${seed}: ${after.max} m²`);
   }
 });
 

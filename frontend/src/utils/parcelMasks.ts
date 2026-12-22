@@ -35,7 +35,7 @@ export function traceContour(mask: Uint8Array, w: number): ImagePoint[] {
   const directions = [-1, -w - 1, -w, -w + 1, 1, w + 1, w, w - 1];
   const seen = new Uint8Array(mask.length);
   const points: ImagePoint[] = [];
-  let at = first, back = 0;
+  let at = first, back = 0, initialStep = -1;
   for (;;) {
     const bit = 1 << back;
     if (seen[at] & bit) return at === first ? points : [];
@@ -45,6 +45,13 @@ export function traceContour(mask: Uint8Array, w: number): ImagePoint[] {
     while (!mask[at + directions[next]]) {
       next = (next + 1) % 8;
       if (next === back) return [];
+    }
+    // On a diagonal apex we can return to the start with a different
+    // backtrack direction. The first *outgoing* edge identifies the cycle;
+    // otherwise the next sample repeats away from first and drops the face.
+    if (at === first) {
+      if (next === initialStep) return points;
+      if (initialStep < 0) initialStep = next;
     }
     const previous = (next + 7) % 8;
     at += directions[next];

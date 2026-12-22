@@ -1,5 +1,40 @@
 
 import type { ExportPreviewResponse } from "../types/geospatial";
+import { computePixelArea, isPolygonValid, openRing, type ImagePoint } from "./digitizingGeometry";
+import { computeEdgePixelLengths } from "./geospatialCalc";
+
+/** Only closed, straight model-space boundaries in explicitly declared metres.
+ * Never infer units, a closing edge or coordinates from annotation text. */
+export function readMetricDxf(text: string) {
+  const tags = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim());
+  let section = "", units = 0;
+  const polygons: { layer: string; points: ImagePoint[]; lengths: number[]; area: number }[] = [];
+  for (let i = 0; i < tags.length - 1; i += 2) {
+    const code = tags[i], value = tags[i + 1];
+    if (code === "0" && value === "SECTION" && tags[i + 2] === "2") section = tags[i + 3];
+    if (code === "0" && value === "ENDSEC") section = "";
+    if (section === "HEADER" && code === "9" && value === "$INSUNITS" && tags[i + 2] === "70") units = Number(tags[i + 3]);
+    if (section !== "ENTITIES" || code !== "0" || value !== "LWPOLYLINE") continue;
+    let flags = 0, layer = "0", valid = true, count = 0;
+    const vertices: ImagePoint[] = [];
+    for (let j = i + 2; j < tags.length - 1 && tags[j] !== "0"; j += 2) {
+      const key = tags[j], v = Number(tags[j + 1]);
+      if (key === "8") layer = tags[j + 1];
+      if (key === "70") flags = v;
+      if (key === "90") count = v;
+      if (key === "10") vertices.push([v, NaN]);
+      if (key === "20" && vertices.length) vertices[vertices.length - 1][1] = v;
+      if ((["42", "67", "210", "220"].includes(key) && v !== 0) || (key === "230" && v !== 1)) valid = false;
+    }
+    const points = openRing(vertices);
+    if (valid && (flags & 1) && vertices.length === count && isPolygonValid(points, 1e-12)) {
+      polygons.push({ layer, points, lengths: computeEdgePixelLengths(points), area: computePixelArea(points) });
+    }
+  }
+  if (units !== 6) throw new Error("DXF harus menyatakan satuan meter ($INSUNITS = 6).");
+  if (!polygons.length) throw new Error("DXF tidak berisi LWPOLYLINE tertutup dengan sisi lurus yang valid.");
+  return polygons;
+}
 
 export async function parseDxfFileInBrowser(
   file: File

@@ -7,7 +7,9 @@ export interface PhotoScan {
 }
 
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
-export const luminance = (r: number, g: number, b: number) => 0.299 * r + 0.587 * g + 0.114 * b;
+// Accumulate the 8-bit channels exactly before dividing. In particular an
+// achromatic stroke must retain its full contrast at the native-fit threshold.
+export const luminance = (r: number, g: number, b: number) => (299 * r + 587 * g + 114 * b) / 1000;
 
 function grayImage({ data, w, h }: PhotoScan) {
   return Uint8Array.from({ length: w * h }, (_, i) => Math.round(luminance(data[4 * i], data[4 * i + 1], data[4 * i + 2])));

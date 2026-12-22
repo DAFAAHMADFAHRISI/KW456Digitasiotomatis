@@ -1,5 +1,8 @@
 import { DxfWriter, Dxfier, LWPolylineFlags, MTextAttachmentPoint, Units, point2d, point3d } from "@tarikjabiri/dxf";
 import type { ProjectedParcel } from "./clientGeo";
+import { readMetricDxf } from "./clientCad";
+import { computePixelArea } from "./digitizingGeometry";
+import { distance } from "./measurementTopology";
 
 // Long MTEXT uses continuation tags (3) followed by a final text tag (1).
 class ParcelDxfier extends Dxfier {
@@ -20,8 +23,10 @@ export function buildDxfFromProjected(parcels: Iterable<ProjectedParcel>): Blob 
   writer.addLayer("PARCEL_INFO", 7, "Continuous");
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   let lastHandle: string | undefined;
+  const expected = new Map<string, ProjectedParcel["ring"]>();
   for (const { ring, properties } of parcels) {
     const layer = `PARCEL_${properties.id}`;
+    expected.set(layer, ring);
     writer.addLayer(layer, 5, "Continuous");
     const [ox, oy] = ring[0];
     let twiceArea = 0, cx = 0, cy = 0;
@@ -57,5 +62,15 @@ export function buildDxfFromProjected(parcels: Iterable<ProjectedParcel>): Blob 
   writer.setVariable("$HANDSEED", { 5: (parseInt(lastHandle, 16) + 1).toString(16).toUpperCase() });
   const tags = new ParcelDxfier();
   writer.document.dxfy(tags);
-  return new Blob([tags.stringify(), "\n"], { type: "application/dxf" });
+  const text = tags.stringify();
+  for (const { layer, points, lengths, area } of readMetricDxf(text)) {
+    const ring = expected.get(layer);
+    if (!ring || points.length + 1 !== ring.length || Math.abs(computePixelArea(ring) - area) > 1e-5 ||
+        points.some((p, i) => distance(p, ring[i]) > 1e-8 || Math.abs(lengths[i] - distance(ring[i], ring[i + 1])) > 1e-8)) {
+      throw new Error(`Validasi baca ulang DXF gagal: ${layer}.`);
+    }
+    expected.delete(layer);
+  }
+  if (expected.size) throw new Error("DXF kehilangan batas bidang tertutup.");
+  return new Blob([text, "\n"], { type: "application/dxf" });
 }

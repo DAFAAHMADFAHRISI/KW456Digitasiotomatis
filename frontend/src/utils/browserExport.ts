@@ -12,7 +12,8 @@ export function normalizeExportStem(customFilename: string | null | undefined): 
 }
 
 export async function exportInBrowser(payload: BatchExportPayload): Promise<BrowserExportResult> {
-  const { export_format: format, projected_crs: crs } = payload;
+  const { export_format: format } = payload;
+  const crs = payload.georeferenced ? payload.projected_crs : "LOCAL_M";
   const stem = normalizeExportStem(payload.custom_filename);
   const parcels = projectParcels(payload);
   if (format === "shapefile") return {
